@@ -1,7 +1,8 @@
 "use client";
 
-import type { MouseEvent, WheelEvent } from "react";
+import type { MouseEvent, WheelEvent, ChangeEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { create, all } from "mathjs";
 
 type ViewState = {
   centerX: number;
@@ -14,18 +15,63 @@ type Status = {
   message: string;
 };
 
+type Params = Record<string, number>;
+
 type GraphItem = {
   id: string;
   expr: string;
   color: string;
   thickness: number;
   visible: boolean;
+  params: Params;
+  tangent: {
+    enabled: boolean;
+    x: number;
+  };
 };
+
+type PointItem = {
+  id: string;
+  x: number;
+  y: number;
+};
+
+type AppState = {
+  graphs: GraphItem[];
+  activeId: string;
+  xMin: number;
+  xMax: number;
+  xRangeMode: "viewport" | "custom";
+  showGrid: boolean;
+  showAxes: boolean;
+  snap: boolean;
+  showPoints: boolean;
+  pointMode: boolean;
+  points: PointItem[];
+};
+
+type ProjectFile = {
+  version: number;
+  state: AppState;
+};
+
+const STORAGE_KEY = "geograph_project_v1";
+const PROJECT_VERSION = 1;
+
+const math = create(all);
 
 const DEFAULT_VIEW: ViewState = {
   centerX: 0,
   centerY: 0,
   scale: 60,
+};
+
+const DEFAULT_PARAMS: Params = {
+  a: 1,
+  b: 1,
+  c: 0,
+  d: 0,
+  m: 1,
 };
 
 const niceStep = (raw: number) => {
@@ -54,48 +100,158 @@ const formatNumber = (value: number, step: number) => {
   return value.toFixed(decimals).replace(/\.?0+$/, "");
 };
 
-const buildFunction = (expr: string) => {
-  const cleaned = expr
-    .replace(/\^/g, "**")
-    .replace(/\bpi\b/gi, "PI")
-    .replace(/\s+/g, " ");
-
-  // eslint-disable-next-line no-new-func
-  return new Function("x", `with (Math) { return ${cleaned}; }`) as (
-    x: number
-  ) => number;
+const normalizeExpr = (expr: string) => {
+  let next = expr;
+  next = next.replace(/(\d)([a-zA-Z])/g, "$1*$2");
+  next = next.replace(/(\d)\s*\(/g, "$1*(");
+  next = next.replace(/\)\s*(\d|[a-zA-Z])/g, ")*$1");
+  next = next.replace(/([a-zA-Z])\s*(\d)/g, "$1*$2");
+  return next;
 };
 
-export default function Home() {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const viewRef = useRef<ViewState>({ ...DEFAULT_VIEW });
-  const draggingRef = useRef(false);
-  const lastPointerRef = useRef({ x: 0, y: 0 });
-  const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
+const formatParseError = (error: unknown) => {
+  if (!error || typeof error !== "object") {
+    return "Ausdruck nicht gueltig. Bitte pruefen.";
+  }
+  const message = String((error as { message?: string }).message ?? "").trim();
+  const clean = message.replace(/^Error:\s*/i, "");
+  const match = clean.match(/char\s*(\d+)/i);
+  if (match) {
+    return `Parser-Fehler bei Position ${match[1]}: ${clean}`;
+  }
+  return `Parser-Fehler: ${clean || "Ausdruck nicht gueltig."}`;
+};
 
-  const [graphs, setGraphs] = useState<GraphItem[]>([
+const compileExpression = (expr: string) => {
+  const node = math.parse(normalizeExpr(expr));
+  const code = node.compile();
+  return (scope: Record<string, number>) => code.evaluate(scope) as number;
+};
+
+const buildScope = (x: number, params: Params) => ({
+  x,
+  pi: Math.PI,
+  e: Math.E,
+  ...params,
+});
+
+const isNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+const isParams = (value: unknown): value is Params => {
+  if (!value || typeof value !== "object") return false;
+  return Object.values(value as Record<string, unknown>).every(isNumber);
+};
+
+const isGraphItem = (value: unknown): value is GraphItem => {
+  if (!value || typeof value !== "object") return false;
+  const item = value as GraphItem;
+  return (
+    typeof item.id === "string" &&
+    typeof item.expr === "string" &&
+    typeof item.color === "string" &&
+    isNumber(item.thickness) &&
+    typeof item.visible === "boolean" &&
+    isParams(item.params) &&
+    typeof item.tangent?.enabled === "boolean" &&
+    isNumber(item.tangent?.x)
+  );
+};
+
+const isAppState = (value: unknown): value is AppState => {
+  if (!value || typeof value !== "object") return false;
+  const state = value as AppState;
+  return (
+    Array.isArray(state.graphs) &&
+    state.graphs.every(isGraphItem) &&
+    typeof state.activeId === "string" &&
+    isNumber(state.xMin) &&
+    isNumber(state.xMax) &&
+    (state.xRangeMode === "viewport" || state.xRangeMode === "custom") &&
+    typeof state.showGrid === "boolean" &&
+    typeof state.showAxes === "boolean" &&
+    typeof state.snap === "boolean" &&
+    typeof state.showPoints === "boolean" &&
+    typeof state.pointMode === "boolean" &&
+    Array.isArray(state.points) &&
+    state.points.every(
+      (point) =>
+        point &&
+        typeof point.id === "string" &&
+        isNumber(point.x) &&
+        isNumber(point.y)
+    )
+  );
+};
+
+const initialState: AppState = {
+  graphs: [
     {
       id: "g1",
       expr: "sin(x)",
       color: "#1f6feb",
       thickness: 2,
       visible: true,
+      params: { ...DEFAULT_PARAMS },
+      tangent: { enabled: false, x: 0 },
     },
-  ]);
-  const [activeId, setActiveId] = useState("g1");
-  const [xMin, setXMin] = useState(-10);
-  const [xMax, setXMax] = useState(10);
-  const [xRangeMode, setXRangeMode] = useState<"viewport" | "custom">(
-    "viewport"
-  );
-  const [showGrid, setShowGrid] = useState(true);
-  const [showAxes, setShowAxes] = useState(true);
-  const [snap, setSnap] = useState(false);
+  ],
+  activeId: "g1",
+  xMin: -10,
+  xMax: 10,
+  xRangeMode: "viewport",
+  showGrid: true,
+  showAxes: true,
+  snap: false,
+  showPoints: true,
+  pointMode: false,
+  points: [],
+};
+
+const templateParams = (expr: string): Params => {
+  if (expr.includes("m*x")) return { m: 1, b: 0 };
+  if (expr.includes("a*x^2")) return { a: 1, b: 0, c: 0 };
+  if (expr.includes("a*sin")) return { a: 1, b: 1, c: 0, d: 0 };
+  if (expr.includes("a*cos")) return { a: 1, b: 1, c: 0, d: 0 };
+  if (expr.includes("exp")) return { a: 1, b: 1, c: 0 };
+  if (expr.includes("log")) return { a: 1, b: 1, c: 0 };
+  if (expr.includes("abs")) return { a: 1, c: 0, d: 0 };
+  if (expr.includes("sqrt")) return { a: 1, c: 0, d: 0 };
+  return { ...DEFAULT_PARAMS };
+};
+
+export default function Home() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const viewRef = useRef<ViewState>({ ...DEFAULT_VIEW });
+  const draggingRef = useRef(false);
+  const movedRef = useRef(false);
+  const lastPointerRef = useRef({ x: 0, y: 0 });
+  const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
+
+  const historyRef = useRef<AppState[]>([]);
+  const futureRef = useRef<AppState[]>([]);
+
+  const [appState, setAppState] = useState<AppState>(initialState);
   const [status, setStatus] = useState<Status>({
     kind: "ok",
     message: "Bereit.",
   });
   const [coords, setCoords] = useState({ x: 0, y: 0 });
+
+  const {
+    graphs,
+    activeId,
+    xMin,
+    xMax,
+    xRangeMode,
+    showGrid,
+    showAxes,
+    snap,
+    showPoints,
+    pointMode,
+    points,
+  } = appState;
 
   const activeGraph = useMemo(
     () => graphs.find((graph) => graph.id === activeId) ?? graphs[0],
@@ -106,16 +262,112 @@ export default function Home() {
     () =>
       graphs.map((graph) => {
         try {
-          return { ...graph, fn: buildFunction(graph.expr), error: "" };
-        } catch {
+          const compiled = compileExpression(graph.expr);
+          const fn = (x: number) => compiled(buildScope(x, graph.params));
+          return { ...graph, fn, error: "" };
+        } catch (error) {
           return {
             ...graph,
             fn: null,
-            error: "Ausdruck nicht gueltig. Bitte pruefen.",
+            error: formatParseError(error),
           };
         }
       }),
     [graphs]
+  );
+
+  const commit = useCallback(
+    (updater: (prev: AppState) => AppState, skipHistory?: boolean) => {
+      setAppState((prev) => {
+        const next = updater(prev);
+        if (!skipHistory) {
+          historyRef.current = [...historyRef.current, prev];
+          futureRef.current = [];
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const undo = useCallback(() => {
+    setAppState((prev) => {
+      const last = historyRef.current.pop();
+      if (!last) return prev;
+      futureRef.current = [prev, ...futureRef.current];
+      return last;
+    });
+  }, []);
+
+  const redo = useCallback(() => {
+    setAppState((prev) => {
+      const next = futureRef.current.shift();
+      if (!next) return prev;
+      historyRef.current = [...historyRef.current, prev];
+      return next;
+    });
+  }, []);
+
+  const updateGraph = useCallback(
+    (id: string, patch: Partial<GraphItem>) => {
+      commit((prev) => ({
+        ...prev,
+        graphs: prev.graphs.map((graph) =>
+          graph.id === id ? { ...graph, ...patch } : graph
+        ),
+      }));
+    },
+    [commit]
+  );
+
+  const updateParam = useCallback(
+    (id: string, key: string, value: number) => {
+      commit((prev) => ({
+        ...prev,
+        graphs: prev.graphs.map((graph) =>
+          graph.id === id
+            ? { ...graph, params: { ...graph.params, [key]: value } }
+            : graph
+        ),
+      }));
+    },
+    [commit]
+  );
+
+  const addGraph = useCallback(() => {
+    commit((prev) => {
+      const nextId = `g${prev.graphs.length + 1}`;
+      const nextGraph: GraphItem = {
+        id: nextId,
+        expr: "x",
+        color: "#e08a3c",
+        thickness: 2,
+        visible: true,
+        params: { ...DEFAULT_PARAMS },
+        tangent: { enabled: false, x: 0 },
+      };
+      return {
+        ...prev,
+        graphs: [...prev.graphs, nextGraph],
+        activeId: nextId,
+      };
+    });
+  }, [commit]);
+
+  const removeGraph = useCallback(
+    (id: string) => {
+      commit((prev) => {
+        const next = prev.graphs.filter((graph) => graph.id !== id);
+        const nextActive =
+          prev.activeId === id && next.length > 0 ? next[0].id : prev.activeId;
+        return {
+          ...prev,
+          graphs: next,
+          activeId: nextActive,
+        };
+      });
+    },
+    [commit]
   );
 
   useEffect(() => {
@@ -136,6 +388,32 @@ export default function Home() {
     }
     setStatus({ kind: "ok", message: "Bereit." });
   }, [compiledGraphs, xMin, xMax, xRangeMode]);
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.key === "z") {
+        event.preventDefault();
+        undo();
+        return;
+      }
+      if (event.ctrlKey && event.key === "y") {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if (event.key.toLowerCase() === "t" && activeGraph) {
+        event.preventDefault();
+        updateGraph(activeGraph.id, {
+          tangent: {
+            ...activeGraph.tangent,
+            enabled: !activeGraph.tangent.enabled,
+          },
+        });
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [activeGraph, redo, undo, updateGraph]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -300,8 +578,72 @@ export default function Home() {
       }
 
       ctx.stroke();
+
+      if (graph.tangent.enabled && Number.isFinite(graph.tangent.x)) {
+        const tx = graph.tangent.x;
+        const h = 1e-4 * Math.max(1, Math.abs(tx));
+        try {
+          const y0 = graph.fn(tx);
+          const y1 = graph.fn(tx + h);
+          const y2 = graph.fn(tx - h);
+          const slope = (y1 - y2) / (2 * h);
+          const lineMinX = visibleMinX;
+          const lineMaxX = visibleMaxX;
+          const yMin = y0 + slope * (lineMinX - tx);
+          const yMax = y0 + slope * (lineMaxX - tx);
+
+          ctx.save();
+          ctx.setLineDash([6, 6]);
+          ctx.strokeStyle = graph.color;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(
+            (lineMinX - centerX) * scale + midX,
+            midY - (yMin - centerY) * scale
+          );
+          ctx.lineTo(
+            (lineMaxX - centerX) * scale + midX,
+            midY - (yMax - centerY) * scale
+          );
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = graph.color;
+          ctx.beginPath();
+          ctx.arc(
+            (tx - centerX) * scale + midX,
+            midY - (y0 - centerY) * scale,
+            4,
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
+          ctx.restore();
+        } catch {
+          // ignore tangent errors
+        }
+      }
     });
-  }, [compiledGraphs, showGrid, showAxes, xMin, xMax, xRangeMode]);
+
+    if (showPoints) {
+      ctx.fillStyle = "rgba(20, 22, 34, 0.85)";
+      points.forEach((pt) => {
+        const px = (pt.x - centerX) * scale + midX;
+        const py = midY - (pt.y - centerY) * scale;
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+  }, [
+    compiledGraphs,
+    showGrid,
+    showAxes,
+    xMin,
+    xMax,
+    xRangeMode,
+    showPoints,
+    points,
+  ]);
 
   useEffect(() => {
     draw();
@@ -356,6 +698,7 @@ export default function Home() {
   const handlePointerDown = useCallback(
     (event: MouseEvent<HTMLCanvasElement>) => {
       draggingRef.current = true;
+      movedRef.current = false;
       lastPointerRef.current = { x: event.clientX, y: event.clientY };
     },
     []
@@ -368,6 +711,9 @@ export default function Home() {
       const { centerX, centerY, scale } = viewRef.current;
       const dx = (event.clientX - lastPointerRef.current.x) / scale;
       const dy = (event.clientY - lastPointerRef.current.y) / scale;
+      if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
+        movedRef.current = true;
+      }
       viewRef.current = {
         centerX: centerX - dx,
         centerY: centerY + dy,
@@ -379,18 +725,68 @@ export default function Home() {
     [draw, updateCoords]
   );
 
-  const stopDragging = useCallback(() => {
-    if (!draggingRef.current) return;
-    draggingRef.current = false;
-    if (snap) {
-      viewRef.current = {
-        ...viewRef.current,
-        centerX: Math.round(viewRef.current.centerX),
-        centerY: Math.round(viewRef.current.centerY),
+  const addPointAt = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const { centerX, centerY, scale } = viewRef.current;
+      let x = (clientX - rect.left - rect.width / 2) / scale + centerX;
+      let y = (rect.height / 2 - (clientY - rect.top)) / scale + centerY;
+      if (snap) {
+        x = Math.round(x);
+        y = Math.round(y);
+      }
+      const point: PointItem = {
+        id: `p${Date.now()}`,
+        x,
+        y,
       };
-      draw();
-    }
-  }, [draw, snap]);
+      commit((prev) => ({ ...prev, points: [...prev.points, point] }));
+    },
+    [commit, snap]
+  );
+
+  const handlePointerUp = useCallback(
+    (event: MouseEvent<HTMLCanvasElement>) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const { centerX, centerY, scale } = viewRef.current;
+      const worldX = (event.clientX - rect.left - rect.width / 2) / scale +
+        centerX;
+
+      if (pointMode && !movedRef.current) {
+        addPointAt(event.clientX, event.clientY);
+      } else if (
+        activeGraph?.tangent.enabled &&
+        !movedRef.current &&
+        !pointMode
+      ) {
+        updateGraph(activeGraph.id, {
+          tangent: { ...activeGraph.tangent, x: worldX },
+        });
+      }
+
+      draggingRef.current = false;
+      if (snap) {
+        viewRef.current = {
+          ...viewRef.current,
+          centerX: Math.round(viewRef.current.centerX),
+          centerY: Math.round(viewRef.current.centerY),
+        };
+        draw();
+      }
+    },
+    [
+      activeGraph,
+      addPointAt,
+      draw,
+      pointMode,
+      snap,
+      updateGraph,
+    ]
+  );
 
   const resetView = () => {
     viewRef.current = { ...DEFAULT_VIEW };
@@ -407,35 +803,94 @@ export default function Home() {
     link.click();
   };
 
-  const updateGraph = (id: string, patch: Partial<GraphItem>) => {
-    setGraphs((prev) =>
-      prev.map((graph) => (graph.id === id ? { ...graph, ...patch } : graph))
-    );
-  };
-
-  const addGraph = () => {
-    setGraphs((prev) => {
-      const nextId = `g${prev.length + 1}`;
-      const nextGraph: GraphItem = {
-        id: nextId,
-        expr: "x",
-        color: "#e08a3c",
-        thickness: 2,
-        visible: true,
-      };
-      setActiveId(nextId);
-      return [...prev, nextGraph];
+  const exportProject = () => {
+    const payload: ProjectFile = {
+      version: PROJECT_VERSION,
+      state: appState,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
     });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "geograph-project.json";
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
-  const removeGraph = (id: string) => {
-    setGraphs((prev) => {
-      const next = prev.filter((graph) => graph.id !== id);
-      if (activeId === id && next.length > 0) {
-        setActiveId(next[0].id);
+  const triggerImport = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleImport = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as
+          | ProjectFile
+          | AppState;
+        let nextState: AppState | null = null;
+        if ("version" in parsed && "state" in parsed) {
+          if (parsed.version !== PROJECT_VERSION) {
+            setStatus({
+              kind: "error",
+              message: "Import fehlgeschlagen: Version nicht unterstuetzt.",
+            });
+            return;
+          }
+          if (isAppState(parsed.state)) {
+            nextState = parsed.state;
+          }
+        } else if (isAppState(parsed)) {
+          nextState = parsed;
+        }
+        if (!nextState) {
+          setStatus({
+            kind: "error",
+            message: "Import fehlgeschlagen: Datei ungueltig.",
+          });
+          return;
+        }
+        setAppState(nextState);
+        historyRef.current = [];
+        futureRef.current = [];
+        setStatus({ kind: "ok", message: "Projekt importiert." });
+      } catch {
+        setStatus({ kind: "error", message: "Import fehlgeschlagen." });
+      } finally {
+        if (event.target) event.target.value = "";
       }
-      return next;
-    });
+    };
+    reader.readAsText(file);
+  };
+
+  const saveProject = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+      setStatus({ kind: "ok", message: "Projekt gespeichert." });
+    } catch {
+      setStatus({ kind: "error", message: "Speichern fehlgeschlagen." });
+    }
+  };
+
+  const loadProject = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) {
+        setStatus({ kind: "error", message: "Kein Projekt gefunden." });
+        return;
+      }
+      const parsed = JSON.parse(raw) as AppState;
+      setAppState(parsed);
+      historyRef.current = [];
+      futureRef.current = [];
+      setStatus({ kind: "ok", message: "Projekt geladen." });
+    } catch {
+      setStatus({ kind: "error", message: "Laden fehlgeschlagen." });
+    }
   };
 
   return (
@@ -449,12 +904,37 @@ export default function Home() {
           </div>
         </div>
         <div className="actions">
+          <button className="btn ghost" type="button" onClick={undo}>
+            Undo
+          </button>
+          <button className="btn ghost" type="button" onClick={redo}>
+            Redo
+          </button>
+          <button className="btn ghost" type="button" onClick={saveProject}>
+            Speichern
+          </button>
+          <button className="btn ghost" type="button" onClick={loadProject}>
+            Laden
+          </button>
+          <button className="btn ghost" type="button" onClick={exportProject}>
+            Export
+          </button>
+          <button className="btn ghost" type="button" onClick={triggerImport}>
+            Import
+          </button>
           <button className="btn ghost" type="button" onClick={resetView}>
             Ansicht zuruecksetzen
           </button>
           <button className="btn" type="button" onClick={exportPng}>
             PNG exportieren
           </button>
+          <input
+            ref={fileInputRef}
+            className="file-input"
+            type="file"
+            accept="application/json"
+            onChange={handleImport}
+          />
         </div>
       </header>
 
@@ -474,7 +954,7 @@ export default function Home() {
                 className={`graph-item ${
                   graph.id === activeId ? "active" : ""
                 }`}
-                onClick={() => setActiveId(graph.id)}
+                onClick={() => commit((prev) => ({ ...prev, activeId: graph.id }))}
               >
                 <span
                   className="graph-dot"
@@ -562,6 +1042,94 @@ export default function Home() {
               />
             </div>
           </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Parameter</div>
+            <div className="panel-help">
+              Passe a, b, c, d, m fuer den aktiven Graphen an.
+            </div>
+          </div>
+          <div className="param-list">
+            {activeGraph &&
+              Object.entries(activeGraph.params).map(([key, value]) => (
+                <div className="param-row" key={key}>
+                  <div className="param-label">{key}</div>
+                  <input
+                    className="param-range"
+                    type="range"
+                    min={-10}
+                    max={10}
+                    step={0.1}
+                    value={value}
+                    onChange={(event) =>
+                      updateParam(activeGraph.id, key, Number(event.target.value))
+                    }
+                  />
+                  <input
+                    className="param-input"
+                    type="number"
+                    step={0.1}
+                    value={value}
+                    onChange={(event) =>
+                      updateParam(activeGraph.id, key, Number(event.target.value))
+                    }
+                  />
+                </div>
+              ))}
+          </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Tangente</div>
+            <div className="panel-help">
+              Tangente am aktiven Graphen per Klick setzen (Hotkey: T).
+            </div>
+          </div>
+          <div className="row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={activeGraph?.tangent.enabled ?? false}
+                onChange={(event) =>
+                  activeGraph &&
+                  updateGraph(activeGraph.id, {
+                    tangent: {
+                      ...activeGraph.tangent,
+                      enabled: event.target.checked,
+                    },
+                  })
+                }
+              />
+              <span>Tangente zeigen</span>
+            </label>
+            <div className="field">
+              <label htmlFor="tangentX">x0</label>
+              <input
+                id="tangentX"
+                type="number"
+                step={0.1}
+                value={activeGraph?.tangent.x ?? 0}
+                onChange={(event) =>
+                  activeGraph &&
+                  updateGraph(activeGraph.id, {
+                    tangent: {
+                      ...activeGraph.tangent,
+                      x: Number(event.target.value),
+                    },
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">x-Bereich</div>
+          </div>
           <div className="row">
             <div className="field">
               <label htmlFor="xrange">x-Bereich</label>
@@ -569,7 +1137,10 @@ export default function Home() {
                 id="xrange"
                 value={xRangeMode}
                 onChange={(event) =>
-                  setXRangeMode(event.target.value as "viewport" | "custom")
+                  commit((prev) => ({
+                    ...prev,
+                    xRangeMode: event.target.value as "viewport" | "custom",
+                  }))
                 }
               >
                 <option value="viewport">Unendlich (sichtbar)</option>
@@ -584,7 +1155,9 @@ export default function Home() {
                 value={xMin}
                 step={1}
                 disabled={xRangeMode !== "custom"}
-                onChange={(event) => setXMin(Number(event.target.value))}
+                onChange={(event) =>
+                  commit((prev) => ({ ...prev, xMin: Number(event.target.value) }))
+                }
               />
             </div>
           </div>
@@ -597,7 +1170,9 @@ export default function Home() {
                 value={xMax}
                 step={1}
                 disabled={xRangeMode !== "custom"}
-                onChange={(event) => setXMax(Number(event.target.value))}
+                onChange={(event) =>
+                  commit((prev) => ({ ...prev, xMax: Number(event.target.value) }))
+                }
               />
             </div>
             <div className="field">
@@ -614,7 +1189,12 @@ export default function Home() {
                 id="showGrid"
                 type="checkbox"
                 checked={showGrid}
-                onChange={(event) => setShowGrid(event.target.checked)}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    showGrid: event.target.checked,
+                  }))
+                }
               />
               <span>Raster</span>
             </label>
@@ -623,7 +1203,12 @@ export default function Home() {
                 id="showAxes"
                 type="checkbox"
                 checked={showAxes}
-                onChange={(event) => setShowAxes(event.target.checked)}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    showAxes: event.target.checked,
+                  }))
+                }
               />
               <span>Achsen</span>
             </label>
@@ -632,11 +1217,87 @@ export default function Home() {
                 id="snap"
                 type="checkbox"
                 checked={snap}
-                onChange={(event) => setSnap(event.target.checked)}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    snap: event.target.checked,
+                  }))
+                }
               />
               <span>Snap auf 1</span>
             </label>
           </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Punkte</div>
+            <div className="panel-help">
+              Punktmodus aktivieren und mit Klick Punkte setzen.
+            </div>
+          </div>
+          <div className="row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={pointMode}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    pointMode: event.target.checked,
+                  }))
+                }
+              />
+              <span>Punktmodus</span>
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={showPoints}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    showPoints: event.target.checked,
+                  }))
+                }
+              />
+              <span>Punkte anzeigen</span>
+            </label>
+          </div>
+          <div className="point-list">
+            {points.length === 0 ? (
+              <div className="note">Noch keine Punkte.</div>
+            ) : (
+              points.map((pt) => (
+                <div className="point-item" key={pt.id}>
+                  <span>
+                    ({formatNumber(pt.x, 0.01)}, {formatNumber(pt.y, 0.01)})
+                  </span>
+                  <button
+                    className="link-button"
+                    type="button"
+                    onClick={() =>
+                      commit((prev) => ({
+                        ...prev,
+                        points: prev.points.filter((p) => p.id !== pt.id),
+                      }))
+                    }
+                  >
+                    Entfernen
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+          {points.length > 0 && (
+            <button
+              className="btn ghost full"
+              type="button"
+              onClick={() => commit((prev) => ({ ...prev, points: [] }))}
+            >
+              Alle Punkte loeschen
+            </button>
+          )}
 
           <div className="panel-divider" />
 
@@ -691,7 +1352,10 @@ export default function Home() {
                 key={template.label}
                 onClick={() =>
                   activeGraph &&
-                  updateGraph(activeGraph.id, { expr: template.expr })
+                  updateGraph(activeGraph.id, {
+                    expr: template.expr,
+                    params: templateParams(template.expr),
+                  })
                 }
               >
                 {template.label}
@@ -727,8 +1391,8 @@ export default function Home() {
               onWheel={handleWheel}
               onMouseDown={handlePointerDown}
               onMouseMove={handlePointerMove}
-              onMouseUp={stopDragging}
-              onMouseLeave={stopDragging}
+              onMouseUp={handlePointerUp}
+              onMouseLeave={handlePointerUp}
               onContextMenu={(event) => event.preventDefault()}
             />
           </div>

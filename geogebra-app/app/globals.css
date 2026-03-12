@@ -383,3 +383,67 @@ input {
     flex-direction: column;
   }
 }
+
+.param-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.param-row {
+  display: grid;
+  grid-template-columns: 28px 1fr 80px;
+  gap: 10px;
+  align-items: center;
+}
+
+.param-label {
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--ink-700);
+}
+
+.param-range {
+  width: 100%;
+}
+
+.param-input {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(24, 28, 42, 0.12);
+  background: #fff;
+}
+
+.point-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.point-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(31, 111, 235, 0.08);
+  color: var(--ink-700);
+  font-size: 0.9rem;
+}
+
+.link-button {
+  border: none;
+  background: transparent;
+  color: var(--ink-700);
+  text-decoration: underline;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.file-input {
+  display: none;
+}
+
+.actions {
+  flex-wrap: wrap;
+}
