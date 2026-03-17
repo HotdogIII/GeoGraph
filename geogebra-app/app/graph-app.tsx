@@ -43,7 +43,16 @@ import {
   isStateLike,
   normalizeState,
   templateParams,
-} from "./lib/state-utils";export default function GraphApp() {
+} from "./lib/state-utils";
+import {
+  buildPolynomialExpr,
+  fitExponential,
+  fitLogarithmic,
+  fitPolynomial,
+  fitSinus,
+} from "./lib/fit";
+
+export default function GraphApp() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fullscreenRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -70,6 +79,11 @@ import {
   const [viewTick, setViewTick] = useState(0);
   const [projectName, setProjectName] = useState("Projekt");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isTableOpen, setIsTableOpen] = useState(false);
+  const [fitType, setFitType] = useState<
+    "linear" | "quadratic" | "cubic" | "exponential" | "logarithmic" | "sinus"
+  >("quadratic");
   const [library, setLibrary] = useState<SavedProject[]>(() => {
     try {
       const raw = localStorage.getItem(LIBRARY_KEY);
@@ -95,7 +109,6 @@ import {
     points,
     showIntersections,
     showMarkers,
-    showLegend,
     snapStep,
     tableStep,
     tableCount,
@@ -104,7 +117,7 @@ import {
   } = appState;
 
   const activeGraph = useMemo(
-    () => graphs.find((graph) => graph.id === activeId) ?? graphs[0],
+    () => graphs.find((graph) => graph.id === activeId) ?? graphs[0] ?? null,
     [graphs, activeId]
   );
 
@@ -210,7 +223,10 @@ import {
 
   const addGraph = useCallback(() => {
     commit((prev) => {
-      const nextId = `g${prev.graphs.length + 1}`;
+      const nextId =
+        prev.graphs.length > 0
+          ? `g${prev.graphs.length + 1}`
+          : `g${Date.now()}`;
       const nextGraph: GraphItem = {
         id: nextId,
         expr: "x",
@@ -232,8 +248,12 @@ import {
     (id: string) => {
       commit((prev) => {
         const next = prev.graphs.filter((graph) => graph.id !== id);
-        const nextActive =
-          prev.activeId === id && next.length > 0 ? next[0].id : prev.activeId;
+          const nextActive =
+            prev.activeId === id
+              ? next.length > 0
+                ? next[0].id
+                : ""
+              : prev.activeId;
         return {
           ...prev,
           graphs: next,
@@ -652,34 +672,7 @@ import {
       });
     }
 
-    if (showLegend) {
-      ctx.save();
-      ctx.fillStyle = "rgba(255,255,255,0.8)";
-      ctx.strokeStyle = "rgba(20,22,34,0.12)";
-      ctx.lineWidth = 1;
-      const boxW = 200;
-      const rowH = 16;
-      const boxH = Math.min(140, 20 + graphs.length * rowH);
-      const x = rect.width - boxW - 16;
-      const y = 16;
-      legendRef.current = { x, y, w: boxW, h: boxH, rowH, ids: graphs.map((g) => g.id) };
-      ctx.beginPath();
-      ctx.roundRect(x, y, boxW, boxH, 10);
-      ctx.fill();
-      ctx.stroke();
-      ctx.font = "12px 'Space Grotesk', sans-serif";
-      ctx.fillStyle = "#141622";
-      graphs.forEach((graph, idx) => {
-        const yy = y + 18 + idx * rowH;
-        ctx.fillStyle = graph.visible ? graph.color : "#a8b0c6";
-        ctx.fillRect(x + 10, yy - 8, 10, 10);
-        ctx.fillStyle = "#141622";
-        ctx.fillText(graph.expr.slice(0, 20), x + 26, yy);
-      });
-      ctx.restore();
-    } else {
-      legendRef.current = null;
-    }
+    legendRef.current = null;
   }, [
     compiledGraphs,
     showGrid,
@@ -691,7 +684,6 @@ import {
     points,
     showIntersections,
     showMarkers,
-    showLegend,
     graphs,
   ]);
 
@@ -866,7 +858,8 @@ import {
         if (pointMode && !movedRef.current) {
           addPointAt(event.clientX, event.clientY);
         } else if (
-          activeGraph?.tangent.enabled &&
+          activeGraph &&
+          activeGraph.tangent.enabled &&
           !movedRef.current &&
           !pointMode
         ) {
@@ -1164,6 +1157,99 @@ import {
     URL.revokeObjectURL(url);
   };
 
+  const fitDegree =
+    fitType === "linear"
+      ? 1
+      : fitType === "quadratic"
+        ? 2
+        : fitType === "cubic"
+          ? 3
+          : null;
+  const minFitPoints =
+    fitType === "linear"
+      ? 2
+      : fitType === "quadratic"
+        ? 3
+        : fitType === "cubic"
+          ? 4
+          : fitType === "sinus"
+            ? 3
+            : 2;
+
+  const applyFit = () => {
+    if (!activeGraph) return;
+    if (points.length < minFitPoints) {
+      setStatus({
+        kind: "error",
+        message: `Bitte mindestens ${minFitPoints} Punkte setzen.`,
+      });
+      return;
+    }
+    let expr = "";
+    if (fitType === "exponential") {
+      const result = fitExponential(points);
+      if (!result) {
+        setStatus({
+          kind: "error",
+          message: "Exponentiell: Bitte nur y > 0 Punkte setzen.",
+        });
+        return;
+      }
+      expr = `${formatNumber(result.a, 1e-4)}*exp(${formatNumber(result.b, 1e-4)}*x)`;
+    } else if (fitType === "logarithmic") {
+      const result = fitLogarithmic(points);
+      if (!result) {
+        setStatus({
+          kind: "error",
+          message: "Logarithmus: Bitte nur x > 0 Punkte setzen.",
+        });
+        return;
+      }
+      const bAbs = formatNumber(Math.abs(result.b), 1e-4);
+      const sign = result.b < 0 ? "-" : "+";
+      expr = `${formatNumber(result.a, 1e-4)} ${sign} ${bAbs}*log(x)`;
+    } else if (fitType === "sinus") {
+      const result = fitSinus(points);
+      if (!result) {
+        setStatus({
+          kind: "error",
+          message: "Sinus: Bitte mindestens 3 Punkte setzen.",
+        });
+        return;
+      }
+      const a = formatNumber(result.a, 1e-4);
+      const b = formatNumber(result.b, 1e-4);
+      const c = formatNumber(result.c, 1e-4);
+      const d = formatNumber(result.d, 1e-4);
+      expr = `${a}*sin(${b}*x + ${c}) + ${d}`;
+    } else {
+      if (fitDegree === null) {
+        setStatus({
+          kind: "error",
+          message: "Kurvenfit fehlgeschlagen: Typ nicht unterstuetzt.",
+        });
+        return;
+      }
+      const coeffs = fitPolynomial(points, fitDegree);
+      if (!coeffs) {
+        setStatus({
+          kind: "error",
+          message: "Kurvenfit fehlgeschlagen: Punkte sind ungueltig.",
+        });
+        return;
+      }
+      expr = buildPolynomialExpr(coeffs);
+    }
+    updateGraph(activeGraph.id, {
+      expr,
+      params: { ...DEFAULT_PARAMS },
+    });
+    setStatus({
+      kind: "ok",
+      message: `Kurvenfit (${fitType}) erstellt.`,
+    });
+  };
+
   return (
     <div className="app">
       <header className="topbar">
@@ -1215,8 +1301,8 @@ import {
         </div>
       </header>
 
-      <main className="layout">
-        <section className="panel">
+      <main className={`layout ${isSidebarOpen ? "" : "sidebar-collapsed"}`}>
+        <section className={`panel ${isSidebarOpen ? "" : "collapsed"}`}>
           <div className="panel-header">
             <div className="panel-title">Graphen</div>
             <div className="panel-help">
@@ -1224,32 +1310,36 @@ import {
             </div>
           </div>
           <div className="graph-list">
-            {graphs.map((graph, index) => (
-              <button
-                key={graph.id}
-                type="button"
-                className={`graph-item ${
-                  graph.id === activeId ? "active" : ""
-                }`}
-                onClick={() => commit((prev) => ({ ...prev, activeId: graph.id }))}
-              >
-                <span
-                  className="graph-dot"
-                  style={{ background: graph.color }}
-                  aria-hidden="true"
-                />
-                <span className="graph-label">
-                  {index + 1}. {graph.expr}
-                </span>
-                <input
-                  type="checkbox"
-                  checked={graph.visible}
-                  onChange={(event) =>
-                    updateGraph(graph.id, { visible: event.target.checked })
+            {graphs.length === 0 ? (
+              <div className="note">Noch kein Graph. Fuege einen hinzu.</div>
+            ) : (
+              graphs.map((graph, index) => (
+                <button
+                  key={graph.id}
+                  type="button"
+                  className={`graph-item ${
+                    graph.id === activeId ? "active" : ""
+                  }`}
+                  onClick={() =>
+                    commit((prev) => ({ ...prev, activeId: graph.id }))
                   }
-                  onClick={(event) => event.stopPropagation()}
-                />
-                {graphs.length > 1 && (
+                >
+                  <span
+                    className="graph-dot"
+                    style={{ background: graph.color }}
+                    aria-hidden="true"
+                  />
+                  <span className="graph-label">
+                    {index + 1}. {graph.expr}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={graph.visible}
+                    onChange={(event) =>
+                      updateGraph(graph.id, { visible: event.target.checked })
+                    }
+                    onClick={(event) => event.stopPropagation()}
+                  />
                   <span
                     className="graph-remove"
                     onClick={(event) => {
@@ -1259,9 +1349,9 @@ import {
                   >
                     Entfernen
                   </span>
-                )}
-              </button>
-            ))}
+                </button>
+              ))
+            )}
           </div>
           <button className="btn ghost full" type="button" onClick={addGraph}>
             + Graph hinzufuegen
@@ -1288,6 +1378,7 @@ import {
                 updateGraph(activeGraph.id, { expr: event.target.value })
               }
               spellCheck={false}
+              disabled={!activeGraph}
             />
             <datalist id="expr-hints">
               {FUNCTION_HINTS.map((hint) => (
@@ -1296,11 +1387,15 @@ import {
             </datalist>
           </div>
           <div className="syntax-preview">
-            {syntaxTokens.map((token, idx) => (
-              <span key={`${token.type}-${idx}`} className={`tok ${token.type}`}>
-                {token.value}
-              </span>
-            ))}
+            {activeGraph ? (
+              syntaxTokens.map((token, idx) => (
+                <span key={`${token.type}-${idx}`} className={`tok ${token.type}`}>
+                  {token.value}
+                </span>
+              ))
+            ) : (
+              <span className="tok text">Kein aktiver Graph.</span>
+            )}
           </div>
           <div className="template-row">
             {FUNCTION_TEMPLATES.map((template) => (
@@ -1317,31 +1412,33 @@ import {
           <div className="row">
             <div className="field">
               <label htmlFor="color">Farbe</label>
-              <input
-                id="color"
-                type="color"
-                value={activeGraph?.color ?? "#1f6feb"}
-                onChange={(event) =>
-                  activeGraph &&
-                  updateGraph(activeGraph.id, { color: event.target.value })
-                }
-              />
+            <input
+              id="color"
+              type="color"
+              value={activeGraph?.color ?? "#1f6feb"}
+              onChange={(event) =>
+                activeGraph &&
+                updateGraph(activeGraph.id, { color: event.target.value })
+              }
+              disabled={!activeGraph}
+            />
             </div>
             <div className="field">
               <label htmlFor="thickness">Linienstaerke</label>
-              <input
-                id="thickness"
-                type="range"
-                min={1}
-                max={6}
-                value={activeGraph?.thickness ?? 2}
-                onChange={(event) =>
-                  activeGraph &&
-                  updateGraph(activeGraph.id, {
-                    thickness: Number(event.target.value),
-                  })
-                }
-              />
+            <input
+              id="thickness"
+              type="range"
+              min={1}
+              max={6}
+              value={activeGraph?.thickness ?? 2}
+              onChange={(event) =>
+                activeGraph &&
+                updateGraph(activeGraph.id, {
+                  thickness: Number(event.target.value),
+                })
+              }
+              disabled={!activeGraph}
+            />
             </div>
           </div>
 
@@ -1354,7 +1451,7 @@ import {
             </div>
           </div>
           <div className="param-list">
-            {activeGraph &&
+            {activeGraph ? (
               Object.entries(activeGraph.params).map(([key, value]) => (
                 <div className="param-row" key={key}>
                   <div className="param-label">{key}</div>
@@ -1379,7 +1476,10 @@ import {
                     }
                   />
                 </div>
-              ))}
+              ))
+            ) : (
+              <div className="note">Erst einen Graph hinzufuegen.</div>
+            )}
           </div>
 
           <div className="panel-divider" />
@@ -1417,19 +1517,6 @@ import {
               />
               <span>Marker</span>
             </label>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={showLegend}
-                onChange={(event) =>
-                  commit((prev) => ({
-                    ...prev,
-                    showLegend: event.target.checked,
-                  }))
-                }
-              />
-              <span>Legende</span>
-            </label>
           </div>
           <div className="row">
             <div className="field">
@@ -1454,6 +1541,56 @@ import {
               </div>
             </div>
           </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Kurvenfit</div>
+            <div className="panel-help">
+              Aus Punkten eine Naeherungsfunktion berechnen.
+            </div>
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="fitType">Funktionstyp</label>
+              <select
+                id="fitType"
+                value={fitType}
+                onChange={(event) =>
+                  setFitType(
+                    event.target.value as
+                      | "linear"
+                      | "quadratic"
+                      | "cubic"
+                      | "exponential"
+                      | "logarithmic"
+                      | "sinus"
+                  )
+                }
+              >
+                <option value="linear">Linear</option>
+                <option value="quadratic">Quadratisch</option>
+                <option value="cubic">Kubisch</option>
+                <option value="exponential">Exponentiell</option>
+                <option value="logarithmic">Logarithmisch</option>
+                <option value="sinus">Sinus</option>
+              </select>
+            </div>
+            <div className="field">
+              <label className="muted">Punkte</label>
+              <div className="note">
+                {points.length} gesetzt, mind. {minFitPoints} noetig
+              </div>
+            </div>
+          </div>
+          <button
+            className="btn ghost full"
+            type="button"
+            onClick={applyFit}
+            disabled={points.length < minFitPoints}
+          >
+            Funktion erstellen
+          </button>
 
           <div className="panel-divider" />
 
@@ -1594,15 +1731,46 @@ import {
         </section>
 
         <section className="canvas-wrap">
-          <div className="canvas-toolbar">
-            <div className="hint">Zoomen: Mausrad - Verschieben: Drag</div>
-            <button className="btn ghost" type="button" onClick={toggleFullscreen}>
-              {isFullscreen ? "Vollbild beenden" : "Vollbild"}
+          <button
+            className="btn ghost canvas-toggle canvas-toggle-left"
+            type="button"
+            onClick={() => setIsSidebarOpen((value) => !value)}
+          >
+            {isSidebarOpen ? "Sidebar einklappen" : "Sidebar ausklappen"}
+          </button>
+          <div className="canvas-toggle-group canvas-toggle-right">
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={() => setIsTableOpen((value) => !value)}
+            >
+              {isTableOpen ? "Tabelle schließen" : "Tabelle öffnen"}
             </button>
-            <div className="coords">
-              x: {formatNumber(coords.x, 1 / viewRef.current.scale)}, y:{" "}
-              {formatNumber(coords.y, 1 / viewRef.current.scale)}
-            </div>
+            {graphs.length > 0 && (
+              <div className="graph-flyout">
+                {graphs.map((graph, index) => (
+                  <button
+                    key={graph.id}
+                    type="button"
+                    className={`graph-flyout-item ${
+                      graph.id === activeId ? "active" : ""
+                    }`}
+                    onClick={() =>
+                      commit((prev) => ({ ...prev, activeId: graph.id }))
+                    }
+                  >
+                    <span
+                      className="graph-dot"
+                      style={{ background: graph.color }}
+                      aria-hidden="true"
+                    />
+                    <span className="graph-label">
+                      {index + 1}. {graph.expr}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <div className="canvas-shell" ref={fullscreenRef}>
             <canvas
@@ -1617,30 +1785,54 @@ import {
               onTouchEnd={handleTouchEnd}
               onContextMenu={(event) => event.preventDefault()}
             />
-          </div>
-          <div className="table-panel">
-            <div className="panel-header">
-              <div className="panel-title">Wertetabelle</div>
+            <div className="canvas-overlay">
+              <div className="overlay-bottom">
+                <div className="coords">
+                  x: {formatNumber(coords.x, 1 / viewRef.current.scale)}, y:{" "}
+                  {formatNumber(coords.y, 1 / viewRef.current.scale)}
+                </div>
+                <button
+                  className="btn ghost"
+                  type="button"
+                  onClick={toggleFullscreen}
+                >
+                  {isFullscreen ? "Vollbild beenden" : "Vollbild"}
+                </button>
+              </div>
             </div>
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>x</th>
-                    <th>y</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tableRows.map((row, idx) => (
-                    <tr key={`${row.x}-${idx}`}>
-                      <td>{formatNumber(row.x, tableStep)}</td>
-                      <td>{formatNumber(row.y, tableStep)}</td>
+          </div>
+          {isTableOpen && (
+            <div className="table-panel floating">
+              <div className="panel-header">
+                <div className="panel-title">Wertetabelle</div>
+                <button
+                  className="link-button"
+                  type="button"
+                  onClick={() => setIsTableOpen(false)}
+                >
+                  Schließen
+                </button>
+              </div>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>x</th>
+                      <th>y</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {tableRows.map((row, idx) => (
+                      <tr key={`${row.x}-${idx}`}>
+                        <td>{formatNumber(row.x, tableStep)}</td>
+                        <td>{formatNumber(row.y, tableStep)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
+          )}
         </section>
       </main>
     </div>

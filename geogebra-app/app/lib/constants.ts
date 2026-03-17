@@ -40,18 +40,8 @@ export const FUNCTION_TEMPLATES = [
 ];
 
 export const initialState: AppState = {
-  graphs: [
-    {
-      id: "g1",
-      expr: "sin(x)",
-      color: "#1f6feb",
-      thickness: 2,
-      visible: true,
-      params: { ...DEFAULT_PARAMS },
-      tangent: { enabled: false, x: 0 },
-    },
-  ],
-  activeId: "g1",
+  graphs: [],
+  activeId: "",
   xMin: -10,
   xMax: 10,
   xRangeMode: "viewport",
