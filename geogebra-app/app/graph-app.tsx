@@ -1,0 +1,1727 @@
+"use client";
+
+import type { ChangeEvent, MouseEvent, TouchEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  DEFAULT_PARAMS,
+  DEFAULT_VIEW,
+  FUNCTION_HINTS,
+  FUNCTION_TEMPLATES,
+  LIBRARY_KEY,
+  PROJECT_VERSION,
+  STORAGE_KEY,
+  initialState,
+} from "./lib/constants";
+import {
+  buildScope,
+  clampCount,
+  compileExpression,
+  formatNumber,
+  formatParseError,
+  niceStep,
+  tokenizeExpr,
+} from "./lib/math-utils";
+import {
+  dedupeMarkers,
+  dedupePoints,
+  findIntersections,
+  findMarkers,
+  refineDerivativeRoot,
+  refineRoot,
+} from "./lib/analysis";
+import type {
+  AppState,
+  GraphItem,
+  PointItem,
+  ProjectFile,
+  SavedProject,
+  Status,
+  ViewState,
+} from "./lib/types";
+import {
+  isAppState,
+  isStateLike,
+  normalizeState,
+  templateParams,
+} from "./lib/state-utils";export default function GraphApp() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fullscreenRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const colorInputRef = useRef<HTMLInputElement | null>(null);
+  const viewRef = useRef<ViewState>({ ...DEFAULT_VIEW });
+  const draggingRef = useRef(false);
+  const movedRef = useRef(false);
+  const lastPointerRef = useRef({ x: 0, y: 0 });
+  const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
+  const rafRef = useRef<number | null>(null);
+  const legendRef = useRef<{ x: number; y: number; w: number; h: number; rowH: number; ids: string[] } | null>(null);
+  const legendColorTargetRef = useRef<string | null>(null);
+  const drawRef = useRef<() => void>(() => undefined);
+
+  const historyRef = useRef<AppState[]>([]);
+  const futureRef = useRef<AppState[]>([]);
+
+  const [appState, setAppState] = useState<AppState>(initialState);
+  const [status, setStatus] = useState<Status>({
+    kind: "ok",
+    message: "Bereit.",
+  });
+  const [coords, setCoords] = useState({ x: 0, y: 0 });
+  const [viewTick, setViewTick] = useState(0);
+  const [projectName, setProjectName] = useState("Projekt");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [library, setLibrary] = useState<SavedProject[]>(() => {
+    try {
+      const raw = localStorage.getItem(LIBRARY_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as SavedProject[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const {
+    graphs,
+    activeId,
+    xMin,
+    xMax,
+    xRangeMode,
+    showGrid,
+    showAxes,
+    snap,
+    showPoints,
+    pointMode,
+    points,
+    showIntersections,
+    showMarkers,
+    showLegend,
+    snapStep,
+    tableStep,
+    tableCount,
+    tableRangeMode,
+    notes,
+  } = appState;
+
+  const activeGraph = useMemo(
+    () => graphs.find((graph) => graph.id === activeId) ?? graphs[0],
+    [graphs, activeId]
+  );
+
+  const syntaxTokens = useMemo(
+    () => tokenizeExpr(activeGraph?.expr ?? ""),
+    [activeGraph?.expr]
+  );
+
+  const compiledGraphs = useMemo(
+    () =>
+      graphs.map((graph) => {
+        try {
+          const compiled = compileExpression(graph.expr);
+          const fn = (x: number) => compiled(buildScope(x, graph.params));
+          return { ...graph, fn, error: "" };
+        } catch (error) {
+          return {
+            ...graph,
+            fn: null,
+            error: formatParseError(error),
+          };
+        }
+      }),
+    [graphs]
+  );
+
+  const commit = useCallback(
+    (updater: (prev: AppState) => AppState, skipHistory?: boolean) => {
+      setAppState((prev) => {
+        const next = updater(prev);
+        if (!skipHistory) {
+          historyRef.current = [...historyRef.current, prev];
+          futureRef.current = [];
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const scheduleDraw = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      drawRef.current();
+    });
+  }, []);
+
+  const undo = useCallback(() => {
+    setAppState((prev) => {
+      const last = historyRef.current.pop();
+      if (!last) return prev;
+      futureRef.current = [prev, ...futureRef.current];
+      return last;
+    });
+  }, []);
+
+  const redo = useCallback(() => {
+    setAppState((prev) => {
+      const next = futureRef.current.shift();
+      if (!next) return prev;
+      historyRef.current = [...historyRef.current, prev];
+      return next;
+    });
+  }, []);
+
+  const updateGraph = useCallback(
+    (id: string, patch: Partial<GraphItem>) => {
+      commit((prev) => ({
+        ...prev,
+        graphs: prev.graphs.map((graph) =>
+          graph.id === id ? { ...graph, ...patch } : graph
+        ),
+      }));
+    },
+    [commit]
+  );
+
+  const updateParam = useCallback(
+    (id: string, key: string, value: number) => {
+      commit((prev) => ({
+        ...prev,
+        graphs: prev.graphs.map((graph) =>
+          graph.id === id
+            ? { ...graph, params: { ...graph.params, [key]: value } }
+            : graph
+        ),
+      }));
+    },
+    [commit]
+  );
+
+  const applyTemplate = useCallback(
+    (expr: string) => {
+      if (!activeGraph) return;
+      updateGraph(activeGraph.id, {
+        expr,
+        params: templateParams(expr),
+      });
+    },
+    [activeGraph, updateGraph]
+  );
+
+  const addGraph = useCallback(() => {
+    commit((prev) => {
+      const nextId = `g${prev.graphs.length + 1}`;
+      const nextGraph: GraphItem = {
+        id: nextId,
+        expr: "x",
+        color: "#e08a3c",
+        thickness: 2,
+        visible: true,
+        params: { ...DEFAULT_PARAMS },
+        tangent: { enabled: false, x: 0 },
+      };
+      return {
+        ...prev,
+        graphs: [...prev.graphs, nextGraph],
+        activeId: nextId,
+      };
+    });
+  }, [commit]);
+
+  const removeGraph = useCallback(
+    (id: string) => {
+      commit((prev) => {
+        const next = prev.graphs.filter((graph) => graph.id !== id);
+        const nextActive =
+          prev.activeId === id && next.length > 0 ? next[0].id : prev.activeId;
+        return {
+          ...prev,
+          graphs: next,
+          activeId: nextActive,
+        };
+      });
+    },
+    [commit]
+  );
+
+  const handleLegendColorChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const targetId = legendColorTargetRef.current;
+      if (!targetId) return;
+      updateGraph(targetId, { color: event.target.value });
+      legendColorTargetRef.current = null;
+    },
+    [updateGraph]
+  );
+
+  useEffect(() => {
+    const firstError = compiledGraphs.find((graph) => graph.error);
+    if (firstError?.error) {
+      setStatus({
+        kind: "error",
+        message: `Fehler in ${firstError.expr}: ${firstError.error}`,
+      });
+      return;
+    }
+    if (xRangeMode === "custom" && xMin >= xMax) {
+      setStatus({
+        kind: "error",
+        message: "x-Min muss kleiner als x-Max sein.",
+      });
+      return;
+    }
+    setStatus({ kind: "ok", message: "Bereit." });
+  }, [compiledGraphs, xMin, xMax, xRangeMode]);
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.key === "z") {
+        event.preventDefault();
+        undo();
+        return;
+      }
+      if (event.ctrlKey && event.key === "y") {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if (event.key.toLowerCase() === "t" && activeGraph) {
+        event.preventDefault();
+        updateGraph(activeGraph.id, {
+          tangent: {
+            ...activeGraph.tangent,
+            enabled: !activeGraph.tangent.enabled,
+          },
+        });
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [activeGraph, redo, undo, updateGraph]);
+
+  useEffect(() => {
+    const handleChange = () => {
+      setIsFullscreen(document.fullscreenElement === fullscreenRef.current);
+    };
+    document.addEventListener("fullscreenchange", handleChange);
+    return () => document.removeEventListener("fullscreenchange", handleChange);
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    const target = fullscreenRef.current;
+    if (!target) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen();
+    } else {
+      void target.requestFullscreen();
+    }
+  }, []);
+
+  const draw = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    if (
+      rect.width !== sizeRef.current.w ||
+      rect.height !== sizeRef.current.h ||
+      dpr !== sizeRef.current.dpr
+    ) {
+      sizeRef.current = { w: rect.width, h: rect.height, dpr };
+      canvas.width = Math.floor(rect.width * dpr);
+      canvas.height = Math.floor(rect.height * dpr);
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+
+    const { centerX, centerY, scale } = viewRef.current;
+    const midX = rect.width / 2;
+    const midY = rect.height / 2;
+
+    ctx.fillStyle = "#f6f2ec";
+    ctx.fillRect(0, 0, rect.width, rect.height);
+
+    let tickStep = niceStep(90 / scale);
+    const maxAbsX = Math.max(
+      Math.abs(centerX - midX / scale),
+      Math.abs(centerX + midX / scale)
+    );
+    const sampleLabel = formatNumber(maxAbsX, tickStep);
+    const labelTargetPx = Math.max(90, sampleLabel.length * 7 + 22);
+    tickStep = niceStep(labelTargetPx / scale);
+
+    if (showGrid) {
+      const step = tickStep;
+      const startX = Math.floor((centerX - midX / scale) / step) * step;
+      const endX = Math.ceil((centerX + midX / scale) / step) * step;
+      const startY = Math.floor((centerY - midY / scale) / step) * step;
+      const endY = Math.ceil((centerY + midY / scale) / step) * step;
+
+      ctx.strokeStyle = "rgba(30, 34, 50, 0.08)";
+      ctx.lineWidth = 1;
+
+      for (let x = startX; x <= endX; x += step) {
+        const sx = (x - centerX) * scale + midX;
+        ctx.beginPath();
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, rect.height);
+        ctx.stroke();
+      }
+
+      for (let y = startY; y <= endY; y += step) {
+        const sy = midY - (y - centerY) * scale;
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(rect.width, sy);
+        ctx.stroke();
+      }
+    }
+
+    if (showAxes) {
+      ctx.strokeStyle = "rgba(24, 28, 42, 0.5)";
+      ctx.lineWidth = 1.5;
+
+      const axisX = midY + centerY * scale;
+      const axisY = midX - centerX * scale;
+
+      ctx.beginPath();
+      ctx.moveTo(0, axisX);
+      ctx.lineTo(rect.width, axisX);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(axisY, 0);
+      ctx.lineTo(axisY, rect.height);
+      ctx.stroke();
+    }
+
+    if (xRangeMode === "custom" && xMin >= xMax) return;
+
+    const visibleMinX =
+      xRangeMode === "custom" ? xMin : centerX - midX / scale;
+    const visibleMaxX =
+      xRangeMode === "custom" ? xMax : centerX + midX / scale;
+
+    const axisX = midY + centerY * scale;
+    const axisY = midX - centerX * scale;
+
+    if (showAxes) {
+      ctx.fillStyle = "rgba(24, 28, 42, 0.75)";
+      ctx.font = "12px 'Space Grotesk', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+
+      const startLabelX =
+        Math.floor((centerX - midX / scale) / tickStep) * tickStep;
+      const endLabelX =
+        Math.ceil((centerX + midX / scale) / tickStep) * tickStep;
+      for (let x = startLabelX; x <= endLabelX; x += tickStep) {
+        if (Math.abs(x) < tickStep * 0.4) continue;
+        const sx = (x - centerX) * scale + midX;
+        if (sx < 12 || sx > rect.width - 12) continue;
+        ctx.fillText(formatNumber(x, tickStep), sx, axisX + 6);
+      }
+
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      const startLabelY =
+        Math.floor((centerY - midY / scale) / tickStep) * tickStep;
+      const endLabelY =
+        Math.ceil((centerY + midY / scale) / tickStep) * tickStep;
+      for (let y = startLabelY; y <= endLabelY; y += tickStep) {
+        if (Math.abs(y) < tickStep * 0.4) continue;
+        const sy = midY - (y - centerY) * scale;
+        if (sy < 12 || sy > rect.height - 12) continue;
+        ctx.fillText(formatNumber(y, tickStep), axisY - 6, sy);
+      }
+    }
+
+    const drawLabel = (px: number, py: number, text: string, color = "#141622") => {
+      ctx.save();
+      ctx.font = "11px 'Space Grotesk', sans-serif";
+      const paddingX = 5;
+      const height = 16;
+      const metrics = ctx.measureText(text);
+      const width = metrics.width + paddingX * 2;
+      let x = px + 10;
+      let y = py - height - 8;
+      if (x + width > rect.width - 4) x = px - width - 10;
+      if (y < 4) y = py + 8;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+      ctx.strokeStyle = "rgba(20, 22, 34, 0.12)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(x, y, width, height, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, x + paddingX, y + height / 2);
+      ctx.restore();
+    };
+    const intersections: { x: number; y: number }[] = [];
+    if (showIntersections) {
+      for (let i = 0; i < compiledGraphs.length; i += 1) {
+        for (let j = i + 1; j < compiledGraphs.length; j += 1) {
+          const gi = compiledGraphs[i];
+          const gj = compiledGraphs[j];
+          if (!gi.visible || !gj.visible || !gi.fn || !gj.fn) continue;
+          intersections.push(
+            ...findIntersections(gi.fn, gj.fn, visibleMinX, visibleMaxX, Math.max(80, Math.floor(rect.width / 8)))
+          );
+        }
+      }
+    }
+
+    compiledGraphs.forEach((graph) => {
+      if (!graph.visible || !graph.fn) return;
+
+      ctx.strokeStyle = graph.color;
+      ctx.lineWidth = graph.thickness;
+      ctx.beginPath();
+
+      let started = false;
+      const pixelStep = 1;
+
+      for (let px = 0; px <= rect.width; px += pixelStep) {
+        const x = (px - midX) / scale + centerX;
+        if (x < visibleMinX || x > visibleMaxX) {
+          started = false;
+          continue;
+        }
+
+        let y: number;
+        try {
+          y = graph.fn(x);
+        } catch {
+          started = false;
+          continue;
+        }
+
+        if (!Number.isFinite(y)) {
+          started = false;
+          continue;
+        }
+
+        const py = midY - (y - centerY) * scale;
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+
+      ctx.stroke();
+
+      if (showMarkers) {
+        const rawMarkers = findMarkers(
+          graph.fn,
+          visibleMinX,
+          visibleMaxX,
+          Math.max(80, Math.floor(rect.width / 8))
+        );
+        const refinedMarkers = rawMarkers.map((marker) => {
+          if (
+            marker.type === "root" &&
+            marker.a !== undefined &&
+            marker.b !== undefined
+          ) {
+            const refinedX = refineRoot(graph.fn, marker.a, marker.b);
+            if (refinedX !== null) {
+              const y = graph.fn(refinedX);
+              if (Number.isFinite(y)) return { ...marker, x: refinedX, y };
+            }
+          }
+          if (marker.type === "ext") {
+            const refinedX = refineDerivativeRoot(graph.fn, marker.x);
+            const y = graph.fn(refinedX);
+            if (Number.isFinite(y)) return { ...marker, x: refinedX, y };
+          }
+          return marker;
+        });
+        const markers = dedupeMarkers(
+          refinedMarkers.filter(
+            (marker) => Number.isFinite(marker.x) && Number.isFinite(marker.y)
+          ),
+          4 / scale
+        );
+        markers.forEach((marker) => {
+          const px = (marker.x - centerX) * scale + midX;
+          const py = midY - (marker.y - centerY) * scale;
+          ctx.fillStyle =
+            marker.type === "root"
+              ? "#1f6feb"
+              : marker.type === "ext"
+                ? "#e08a3c"
+                : "#6dd8c5";
+          ctx.beginPath();
+          ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        markers.slice(0, 8).forEach((marker) => {
+          const px = (marker.x - centerX) * scale + midX;
+          const py = midY - (marker.y - centerY) * scale;
+          const kind =
+            marker.type === "root"
+              ? "N"
+              : marker.type === "ext"
+                ? "E"
+                : "W";
+          const label = `${kind}(${formatNumber(marker.x, tickStep)}, ${formatNumber(marker.y, tickStep)})`;
+          drawLabel(px, py, label, "#141622");
+        });
+      }
+
+      if (graph.tangent.enabled && Number.isFinite(graph.tangent.x)) {
+        const tx = graph.tangent.x;
+        const h = 1e-4 * Math.max(1, Math.abs(tx));
+        try {
+          const y0 = graph.fn(tx);
+          const y1 = graph.fn(tx + h);
+          const y2 = graph.fn(tx - h);
+          const slope = (y1 - y2) / (2 * h);
+          const lineMinX = visibleMinX;
+          const lineMaxX = visibleMaxX;
+          const yMin = y0 + slope * (lineMinX - tx);
+          const yMax = y0 + slope * (lineMaxX - tx);
+
+          ctx.save();
+          ctx.setLineDash([6, 6]);
+          ctx.strokeStyle = graph.color;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(
+            (lineMinX - centerX) * scale + midX,
+            midY - (yMin - centerY) * scale
+          );
+          ctx.lineTo(
+            (lineMaxX - centerX) * scale + midX,
+            midY - (yMax - centerY) * scale
+          );
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = graph.color;
+          ctx.beginPath();
+          ctx.arc(
+            (tx - centerX) * scale + midX,
+            midY - (y0 - centerY) * scale,
+            4,
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
+          ctx.restore();
+        } catch {
+          // ignore tangent errors
+        }
+      }
+    });
+
+    const intersectionPoints = dedupePoints(intersections, 4 / scale);
+    if (intersectionPoints.length > 0) {
+      ctx.fillStyle = "#141622";
+      intersectionPoints.forEach((pt) => {
+        const px = (pt.x - centerX) * scale + midX;
+        const py = midY - (pt.y - centerY) * scale;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      intersectionPoints.slice(0, 8).forEach((pt, idx) => {
+        const px = (pt.x - centerX) * scale + midX;
+        const py = midY - (pt.y - centerY) * scale;
+        const label = `S${idx + 1}(${formatNumber(pt.x, tickStep)}, ${formatNumber(pt.y, tickStep)})`;
+        drawLabel(px, py, label, "#141622");
+      });
+    }
+
+    if (showPoints) {
+      ctx.fillStyle = "rgba(20, 22, 34, 0.85)";
+      points.forEach((pt) => {
+        const px = (pt.x - centerX) * scale + midX;
+        const py = midY - (pt.y - centerY) * scale;
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    if (showLegend) {
+      ctx.save();
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      ctx.strokeStyle = "rgba(20,22,34,0.12)";
+      ctx.lineWidth = 1;
+      const boxW = 200;
+      const rowH = 16;
+      const boxH = Math.min(140, 20 + graphs.length * rowH);
+      const x = rect.width - boxW - 16;
+      const y = 16;
+      legendRef.current = { x, y, w: boxW, h: boxH, rowH, ids: graphs.map((g) => g.id) };
+      ctx.beginPath();
+      ctx.roundRect(x, y, boxW, boxH, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = "12px 'Space Grotesk', sans-serif";
+      ctx.fillStyle = "#141622";
+      graphs.forEach((graph, idx) => {
+        const yy = y + 18 + idx * rowH;
+        ctx.fillStyle = graph.visible ? graph.color : "#a8b0c6";
+        ctx.fillRect(x + 10, yy - 8, 10, 10);
+        ctx.fillStyle = "#141622";
+        ctx.fillText(graph.expr.slice(0, 20), x + 26, yy);
+      });
+      ctx.restore();
+    } else {
+      legendRef.current = null;
+    }
+  }, [
+    compiledGraphs,
+    showGrid,
+    showAxes,
+    xMin,
+    xMax,
+    xRangeMode,
+    showPoints,
+    points,
+    showIntersections,
+    showMarkers,
+    showLegend,
+    graphs,
+  ]);
+
+  useEffect(() => {
+    drawRef.current = draw;
+  }, [draw]);
+
+  useEffect(() => {
+    scheduleDraw();
+  }, [scheduleDraw, compiledGraphs]);
+
+  useEffect(() => {
+    const handleResize = () => scheduleDraw();
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [scheduleDraw]);
+
+  const updateCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const { centerX, centerY, scale } = viewRef.current;
+      const x = (clientX - rect.left - rect.width / 2) / scale + centerX;
+      const y = (rect.height / 2 - (clientY - rect.top)) / scale + centerY;
+      setCoords({ x, y });
+    },
+    [setCoords]
+  );
+
+  const zoomAt = useCallback(
+    (clientX: number, clientY: number, deltaY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const { centerX, centerY, scale } = viewRef.current;
+      const mouseX = clientX - rect.left;
+      const mouseY = clientY - rect.top;
+      const worldX = (mouseX - rect.width / 2) / scale + centerX;
+      const worldY = (rect.height / 2 - mouseY) / scale + centerY;
+
+      const direction = deltaY > 0 ? 0.9 : 1.1;
+      const nextScale = scale * direction;
+      const nextCenterX = worldX - (mouseX - rect.width / 2) / nextScale;
+      const nextCenterY = worldY - (rect.height / 2 - mouseY) / nextScale;
+
+      viewRef.current = {
+        centerX: nextCenterX,
+        centerY: nextCenterY,
+        scale: nextScale,
+      };
+      setViewTick((value) => value + 1);
+      scheduleDraw();
+    },
+    [scheduleDraw]
+  );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (event: globalThis.WheelEvent) => {
+      event.preventDefault();
+      if (event.deltaY === 0) return;
+      zoomAt(event.clientX, event.clientY, event.deltaY);
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [zoomAt]);
+
+  const handlePointerDown = useCallback(
+    (event: MouseEvent<HTMLCanvasElement>) => {
+      draggingRef.current = true;
+      movedRef.current = false;
+      lastPointerRef.current = { x: event.clientX, y: event.clientY };
+    },
+    []
+  );
+
+  const handlePointerMove = useCallback(
+    (event: MouseEvent<HTMLCanvasElement>) => {
+      updateCoords(event.clientX, event.clientY);
+      if (!draggingRef.current) return;
+      const { centerX, centerY, scale } = viewRef.current;
+      const dx = (event.clientX - lastPointerRef.current.x) / scale;
+      const dy = (event.clientY - lastPointerRef.current.y) / scale;
+      if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
+        movedRef.current = true;
+      }
+      viewRef.current = {
+        centerX: centerX - dx,
+        centerY: centerY + dy,
+        scale,
+      };
+      lastPointerRef.current = { x: event.clientX, y: event.clientY };
+      scheduleDraw();
+    },
+    [scheduleDraw, updateCoords]
+  );
+
+  const addPointAt = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const { centerX, centerY, scale } = viewRef.current;
+      let x = (clientX - rect.left - rect.width / 2) / scale + centerX;
+      let y = (rect.height / 2 - (clientY - rect.top)) / scale + centerY;
+      if (snap) {
+        x = Math.round(x / snapStep) * snapStep;
+        y = Math.round(y / snapStep) * snapStep;
+      }
+      const point: PointItem = {
+        id: `p${Date.now()}`,
+        x,
+        y,
+      };
+      commit((prev) => ({ ...prev, points: [...prev.points, point] }));
+    },
+    [commit, snap, snapStep]
+  );
+
+  const handlePointerUp = useCallback(
+    (event: MouseEvent<HTMLCanvasElement>) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const { centerX, scale } = viewRef.current;
+      const worldX =
+        (event.clientX - rect.left - rect.width / 2) / scale + centerX;
+
+      let consumed = false;
+      if (!movedRef.current) {
+        const legend = legendRef.current;
+        if (legend) {
+          const lx = event.clientX - rect.left;
+          const ly = event.clientY - rect.top;
+          if (
+            lx >= legend.x &&
+            lx <= legend.x + legend.w &&
+            ly >= legend.y &&
+            ly <= legend.y + legend.h
+          ) {
+            const idx = Math.floor((ly - (legend.y + 10)) / legend.rowH);
+            if (idx >= 0 && idx < legend.ids.length) {
+              const graphId = legend.ids[idx];
+              const graph = graphs.find((g) => g.id === graphId);
+              if (graph) {
+                const squareX = legend.x + 10;
+                const squareY = legend.y + 10 + idx * legend.rowH;
+                const inColorSquare =
+                  lx >= squareX &&
+                  lx <= squareX + 10 &&
+                  ly >= squareY &&
+                  ly <= squareY + 10;
+                if (inColorSquare) {
+                  legendColorTargetRef.current = graph.id;
+                  if (colorInputRef.current) {
+                    colorInputRef.current.value = graph.color;
+                    colorInputRef.current.click();
+                  }
+                } else {
+                  updateGraph(graph.id, { visible: !graph.visible });
+                }
+                consumed = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!consumed) {
+        if (pointMode && !movedRef.current) {
+          addPointAt(event.clientX, event.clientY);
+        } else if (
+          activeGraph?.tangent.enabled &&
+          !movedRef.current &&
+          !pointMode
+        ) {
+          updateGraph(activeGraph.id, {
+            tangent: { ...activeGraph.tangent, x: worldX },
+          });
+        }
+      }
+
+      if (movedRef.current) {
+        setViewTick((value) => value + 1);
+      }
+
+      draggingRef.current = false;
+      if (snap) {
+        viewRef.current = {
+          ...viewRef.current,
+          centerX: Math.round(viewRef.current.centerX / snapStep) * snapStep,
+          centerY: Math.round(viewRef.current.centerY / snapStep) * snapStep,
+        };
+        scheduleDraw();
+      }
+    },
+    [
+      activeGraph,
+      addPointAt,
+      graphs,
+      pointMode,
+      snap,
+      snapStep,
+      scheduleDraw,
+      updateGraph,
+    ]
+  );
+
+  const handleTouchStart = useCallback((event: TouchEvent<HTMLCanvasElement>) => {
+    if (event.touches.length === 1) {
+      draggingRef.current = true;
+      movedRef.current = false;
+      lastPointerRef.current = {
+        x: event.touches[0].clientX,
+        y: event.touches[0].clientY,
+      };
+    }
+  }, []);
+
+  const handleTouchMove = useCallback(
+    (event: TouchEvent<HTMLCanvasElement>) => {
+      if (event.touches.length === 1) {
+        handlePointerMove({
+          clientX: event.touches[0].clientX,
+          clientY: event.touches[0].clientY,
+        } as unknown as MouseEvent<HTMLCanvasElement>);
+      }
+      if (event.touches.length === 2) {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const [t1, t2] = Array.from(event.touches);
+        const dx = t1.clientX - t2.clientX;
+        const dy = t1.clientY - t2.clientY;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        const centerX = (t1.clientX + t2.clientX) / 2;
+        const centerY = (t1.clientY + t2.clientY) / 2;
+        const { scale, centerX: cx, centerY: cy } = viewRef.current;
+        const worldX = (centerX - rect.left - rect.width / 2) / scale + cx;
+        const worldY = (rect.height / 2 - (centerY - rect.top)) / scale + cy;
+        const nextScale = scale * (dist / 160);
+        viewRef.current = {
+          centerX: worldX - (centerX - rect.left - rect.width / 2) / nextScale,
+          centerY: worldY - (rect.height / 2 - (centerY - rect.top)) / nextScale,
+          scale: nextScale,
+        };
+        scheduleDraw();
+      }
+    },
+    [handlePointerMove, scheduleDraw]
+  );
+
+  const handleTouchEnd = useCallback(
+    (event: TouchEvent<HTMLCanvasElement>) => {
+      if (event.touches.length === 0) {
+        if (movedRef.current) {
+          setViewTick((value) => value + 1);
+        }
+        draggingRef.current = false;
+      }
+    },
+    [setViewTick]
+  );
+
+  const resetView = () => {
+    viewRef.current = { ...DEFAULT_VIEW };
+    setViewTick((value) => value + 1);
+    scheduleDraw();
+  };
+
+  const exportPng = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const url = canvas.toDataURL("image/png");
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "geograph.png";
+    link.click();
+  };
+
+  const exportProject = () => {
+    const payload: ProjectFile = {
+      version: PROJECT_VERSION,
+      state: appState,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "geograph-project.json";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const triggerImport = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleImport = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as
+          | ProjectFile
+          | AppState;
+        let nextState: AppState | null = null;
+        const resolveState = (value: AppState | Partial<AppState>) =>
+          normalizeState(value);
+        if ("version" in parsed && "state" in parsed) {
+          if (parsed.version !== PROJECT_VERSION) {
+            setStatus({
+              kind: "error",
+              message: "Import fehlgeschlagen: Version nicht unterstuetzt.",
+            });
+            return;
+          }
+          if (isAppState(parsed.state)) {
+            nextState = resolveState(parsed.state);
+          } else if (isStateLike(parsed.state)) {
+            nextState = resolveState(parsed.state);
+          }
+        } else if (isAppState(parsed)) {
+          nextState = resolveState(parsed);
+        } else if (isStateLike(parsed)) {
+          nextState = resolveState(parsed);
+        }
+        if (!nextState) {
+          setStatus({
+            kind: "error",
+            message: "Import fehlgeschlagen: Datei ungueltig.",
+          });
+          return;
+        }
+        setAppState(nextState);
+        historyRef.current = [];
+        futureRef.current = [];
+        setStatus({ kind: "ok", message: "Projekt importiert." });
+      } catch {
+        setStatus({ kind: "error", message: "Import fehlgeschlagen." });
+      } finally {
+        if (event.target) event.target.value = "";
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const saveProject = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+      setStatus({ kind: "ok", message: "Projekt gespeichert." });
+    } catch {
+      setStatus({ kind: "error", message: "Speichern fehlgeschlagen." });
+    }
+  };
+
+  const loadProject = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) {
+        setStatus({ kind: "error", message: "Kein Projekt gefunden." });
+        return;
+      }
+      const parsed = JSON.parse(raw) as AppState;
+      if (isAppState(parsed)) {
+        setAppState(normalizeState(parsed));
+      } else if (isStateLike(parsed)) {
+        setAppState(normalizeState(parsed));
+      } else {
+        setStatus({ kind: "error", message: "Projekt ungueltig." });
+        return;
+      }
+      historyRef.current = [];
+      futureRef.current = [];
+      setStatus({ kind: "ok", message: "Projekt geladen." });
+    } catch {
+      setStatus({ kind: "error", message: "Laden fehlgeschlagen." });
+    }
+  };
+
+  const saveToLibrary = () => {
+    const entry: SavedProject = {
+      id: `lib-${Date.now()}`,
+      name: projectName.trim() || "Projekt",
+      savedAt: Date.now(),
+      state: appState,
+    };
+    const next = [entry, ...library].slice(0, 20);
+    setLibrary(next);
+    localStorage.setItem(LIBRARY_KEY, JSON.stringify(next));
+  };
+
+  const loadFromLibrary = (entry: SavedProject) => {
+    if (isAppState(entry.state)) {
+      setAppState(normalizeState(entry.state));
+    } else if (isStateLike(entry.state)) {
+      setAppState(normalizeState(entry.state));
+    } else {
+      setStatus({ kind: "error", message: "Projekt ungueltig." });
+      return;
+    }
+    historyRef.current = [];
+    futureRef.current = [];
+    setStatus({ kind: "ok", message: "Projekt geladen." });
+  };
+
+  const removeFromLibrary = (id: string) => {
+    const next = library.filter((item) => item.id !== id);
+    setLibrary(next);
+    localStorage.setItem(LIBRARY_KEY, JSON.stringify(next));
+  };
+
+  const tableRows = useMemo(() => {
+    void viewTick;
+    if (!activeGraph || !activeGraph.expr) return [] as { x: number; y: number }[];
+    const compiled = compiledGraphs.find((g) => g.id === activeGraph.id)?.fn;
+    if (!compiled) return [];
+    const count = clampCount(tableCount);
+    const step = tableStep > 0 ? tableStep : 0.5;
+    let minX: number;
+    let maxX: number;
+    if (tableRangeMode === "xrange" && xRangeMode === "custom") {
+      minX = xMin;
+      maxX = xMax;
+    } else {
+      const { centerX, scale } = viewRef.current;
+      const width = sizeRef.current.w || 800;
+      minX = centerX - (width / 2) / scale;
+      maxX = centerX + (width / 2) / scale;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX) || minX >= maxX) {
+      return [];
+    }
+    const maxRows = Math.min(count, Math.floor((maxX - minX) / step) + 1);
+    const rows: { x: number; y: number }[] = [];
+    for (let i = 0; i < maxRows; i += 1) {
+      const x = minX + i * step;
+      const y = compiled(x);
+      if (Number.isFinite(y)) rows.push({ x, y });
+    }
+    return rows;
+  }, [
+    activeGraph,
+    compiledGraphs,
+    tableCount,
+    tableStep,
+    tableRangeMode,
+    xRangeMode,
+    xMin,
+    xMax,
+    viewTick,
+  ]);
+
+  const exportCsv = () => {
+    const lines = ["x,y"];
+    tableRows.forEach((row) => {
+      lines.push(`${row.x},${row.y}`);
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "geograph-table.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <div className="logo" aria-hidden="true" />
+          <div>
+            <div className="title">GeoGraph</div>
+            <div className="subtitle">Graphen zuerst. Klar. Schnell.</div>
+          </div>
+        </div>
+        <div className="actions">
+          <button className="btn ghost" type="button" onClick={undo}>
+            Undo
+          </button>
+          <button className="btn ghost" type="button" onClick={redo}>
+            Redo
+          </button>
+          <button className="btn ghost" type="button" onClick={saveProject}>
+            Speichern
+          </button>
+          <button className="btn ghost" type="button" onClick={loadProject}>
+            Laden
+          </button>
+          <button className="btn ghost" type="button" onClick={exportProject}>
+            Export
+          </button>
+          <button className="btn ghost" type="button" onClick={triggerImport}>
+            Import
+          </button>
+          <button className="btn ghost" type="button" onClick={resetView}>
+            Ansicht zuruecksetzen
+          </button>
+          <button className="btn" type="button" onClick={exportPng}>
+            PNG exportieren
+          </button>
+          <input
+            ref={fileInputRef}
+            className="file-input"
+            type="file"
+            accept="application/json"
+            onChange={handleImport}
+          />
+          <input
+            ref={colorInputRef}
+            className="file-input"
+            type="color"
+            onChange={handleLegendColorChange}
+          />
+        </div>
+      </header>
+
+      <main className="layout">
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">Graphen</div>
+            <div className="panel-help">
+              Mehrere Funktionen gleichzeitig anzeigen und verwalten.
+            </div>
+          </div>
+          <div className="graph-list">
+            {graphs.map((graph, index) => (
+              <button
+                key={graph.id}
+                type="button"
+                className={`graph-item ${
+                  graph.id === activeId ? "active" : ""
+                }`}
+                onClick={() => commit((prev) => ({ ...prev, activeId: graph.id }))}
+              >
+                <span
+                  className="graph-dot"
+                  style={{ background: graph.color }}
+                  aria-hidden="true"
+                />
+                <span className="graph-label">
+                  {index + 1}. {graph.expr}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={graph.visible}
+                  onChange={(event) =>
+                    updateGraph(graph.id, { visible: event.target.checked })
+                  }
+                  onClick={(event) => event.stopPropagation()}
+                />
+                {graphs.length > 1 && (
+                  <span
+                    className="graph-remove"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      removeGraph(graph.id);
+                    }}
+                  >
+                    Entfernen
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+          <button className="btn ghost full" type="button" onClick={addGraph}>
+            + Graph hinzufuegen
+          </button>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Aktiver Graph</div>
+            <div className="panel-help">
+              Beispiele: <span>sin(x)</span>, <span>x^2 - 3*x + 2</span>,{" "}
+              <span>0.5*cos(2*x)</span>
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="expr">y =</label>
+            <input
+              id="expr"
+              type="text"
+              list="expr-hints"
+              value={activeGraph?.expr ?? ""}
+              onChange={(event) =>
+                activeGraph &&
+                updateGraph(activeGraph.id, { expr: event.target.value })
+              }
+              spellCheck={false}
+            />
+            <datalist id="expr-hints">
+              {FUNCTION_HINTS.map((hint) => (
+                <option key={hint} value={hint} />
+              ))}
+            </datalist>
+          </div>
+          <div className="syntax-preview">
+            {syntaxTokens.map((token, idx) => (
+              <span key={`${token.type}-${idx}`} className={`tok ${token.type}`}>
+                {token.value}
+              </span>
+            ))}
+          </div>
+          <div className="template-row">
+            {FUNCTION_TEMPLATES.map((template) => (
+              <button
+                key={template.id}
+                className="btn ghost"
+                type="button"
+                onClick={() => applyTemplate(template.expr)}
+              >
+                {template.label}
+              </button>
+            ))}
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="color">Farbe</label>
+              <input
+                id="color"
+                type="color"
+                value={activeGraph?.color ?? "#1f6feb"}
+                onChange={(event) =>
+                  activeGraph &&
+                  updateGraph(activeGraph.id, { color: event.target.value })
+                }
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="thickness">Linienstaerke</label>
+              <input
+                id="thickness"
+                type="range"
+                min={1}
+                max={6}
+                value={activeGraph?.thickness ?? 2}
+                onChange={(event) =>
+                  activeGraph &&
+                  updateGraph(activeGraph.id, {
+                    thickness: Number(event.target.value),
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Parameter</div>
+            <div className="panel-help">
+              Passe a, b, c, d, m fuer den aktiven Graphen an.
+            </div>
+          </div>
+          <div className="param-list">
+            {activeGraph &&
+              Object.entries(activeGraph.params).map(([key, value]) => (
+                <div className="param-row" key={key}>
+                  <div className="param-label">{key}</div>
+                  <input
+                    className="param-range"
+                    type="range"
+                    min={-10}
+                    max={10}
+                    step={0.1}
+                    value={value}
+                    onChange={(event) =>
+                      updateParam(activeGraph.id, key, Number(event.target.value))
+                    }
+                  />
+                  <input
+                    className="param-input"
+                    type="number"
+                    step={0.1}
+                    value={value}
+                    onChange={(event) =>
+                      updateParam(activeGraph.id, key, Number(event.target.value))
+                    }
+                  />
+                </div>
+              ))}
+          </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Analyse</div>
+            <div className="panel-help">
+              Intersections, Marker, Legende, Snap.
+            </div>
+          </div>
+          <div className="toggle-row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={showIntersections}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    showIntersections: event.target.checked,
+                  }))
+                }
+              />
+              <span>Schnittpunkte</span>
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={showMarkers}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    showMarkers: event.target.checked,
+                  }))
+                }
+              />
+              <span>Marker</span>
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={showLegend}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    showLegend: event.target.checked,
+                  }))
+                }
+              />
+              <span>Legende</span>
+            </label>
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="snapstep">Snap-Schritt</label>
+              <input
+                id="snapstep"
+                type="number"
+                step={0.1}
+                value={snapStep}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    snapStep: Number(event.target.value) || 1,
+                  }))
+                }
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="zoom">Zoom</label>
+              <div className="note">
+                1u = {formatNumber(viewRef.current.scale, 0.001)} px
+              </div>
+            </div>
+          </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Wertetabelle</div>
+            <div className="panel-help">Aktiver Graph als Tabelle/CSV.</div>
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="tablestep">Schritt</label>
+              <input
+                id="tablestep"
+                type="number"
+                step={0.1}
+                value={tableStep}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    tableStep: Number(event.target.value) || 0.5,
+                  }))
+                }
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="tablecount">Anzahl</label>
+              <input
+                id="tablecount"
+                type="number"
+                step={1}
+                value={tableCount}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    tableCount: clampCount(Number(event.target.value) || 21),
+                  }))
+                }
+              />
+            </div>
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="tablerange">Bereich</label>
+              <select
+                id="tablerange"
+                value={tableRangeMode}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    tableRangeMode: event.target.value as "viewport" | "xrange",
+                  }))
+                }
+              >
+                <option value="viewport">Ansicht (Zoom)</option>
+                <option value="xrange">x-Bereich</option>
+              </select>
+            </div>
+          </div>
+          <button className="btn ghost full" type="button" onClick={exportCsv}>
+            CSV exportieren
+          </button>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Projekt-Bibliothek</div>
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="projectName">Name</label>
+              <input
+                id="projectName"
+                type="text"
+                value={projectName}
+                onChange={(event) => setProjectName(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label className="muted">Aktion</label>
+              <button className="btn ghost full" type="button" onClick={saveToLibrary}>
+                In Bibliothek speichern
+              </button>
+            </div>
+          </div>
+          <div className="library-list">
+            {library.length === 0 ? (
+              <div className="note">Keine Projekte gespeichert.</div>
+            ) : (
+              library.map((entry) => (
+                <div className="library-item" key={entry.id}>
+                  <span>{entry.name}</span>
+                  <div className="library-actions">
+                    <button
+                      className="link-button"
+                      type="button"
+                      onClick={() => loadFromLibrary(entry)}
+                    >
+                      Laden
+                    </button>
+                    <button
+                      className="link-button"
+                      type="button"
+                      onClick={() => removeFromLibrary(entry.id)}
+                    >
+                      Loeschen
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Notizen</div>
+          </div>
+          <textarea
+            className="notes"
+            rows={4}
+            value={notes}
+            onChange={(event) =>
+              commit((prev) => ({ ...prev, notes: event.target.value }))
+            }
+            placeholder="Notizen zum Projekt..."
+          />
+
+          <div className="panel-divider" />
+
+          <div className="panel-header">
+            <div className="panel-title">Hinweise</div>
+            <div className="panel-help">
+              Funktionen ohne <span>Math.</span> nutzen: <span>sin</span>,{" "}
+              <span>cos</span>, <span>tan</span>, <span>sqrt</span>,{" "}
+              <span>abs</span>, <span>log</span>, <span>exp</span>.
+            </div>
+          </div>
+          <div className={`status ${status.kind}`}>{status.message}</div>
+        </section>
+
+        <section className="canvas-wrap">
+          <div className="canvas-toolbar">
+            <div className="hint">Zoomen: Mausrad - Verschieben: Drag</div>
+            <button className="btn ghost" type="button" onClick={toggleFullscreen}>
+              {isFullscreen ? "Vollbild beenden" : "Vollbild"}
+            </button>
+            <div className="coords">
+              x: {formatNumber(coords.x, 1 / viewRef.current.scale)}, y:{" "}
+              {formatNumber(coords.y, 1 / viewRef.current.scale)}
+            </div>
+          </div>
+          <div className="canvas-shell" ref={fullscreenRef}>
+            <canvas
+              ref={canvasRef}
+              className="graph"
+              onMouseDown={handlePointerDown}
+              onMouseMove={handlePointerMove}
+              onMouseUp={handlePointerUp}
+              onMouseLeave={handlePointerUp}
+              onTouchStart={handleTouchStart}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleTouchEnd}
+              onContextMenu={(event) => event.preventDefault()}
+            />
+          </div>
+          <div className="table-panel">
+            <div className="panel-header">
+              <div className="panel-title">Wertetabelle</div>
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>x</th>
+                    <th>y</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tableRows.map((row, idx) => (
+                    <tr key={`${row.x}-${idx}`}>
+                      <td>{formatNumber(row.x, tableStep)}</td>
+                      <td>{formatNumber(row.y, tableStep)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
