@@ -87,3 +87,26 @@ export const tokenizeExpr = (expr: string) => {
 };
 
 export const clampCount = (value: number) => Math.max(5, Math.min(200, value));
+
+export const extractVariables = (expr: string) => {
+  const reserved = new Set([
+    "x",
+    "pi",
+    "e",
+    "sin",
+    "cos",
+    "tan",
+    "sqrt",
+    "abs",
+    "log",
+    "exp",
+  ]);
+  const vars = new Set<string>();
+  tokenizeExpr(expr).forEach((token) => {
+    if (token.type === "var") {
+      const name = token.value;
+      if (!reserved.has(name)) vars.add(name);
+    }
+  });
+  return Array.from(vars);
+};

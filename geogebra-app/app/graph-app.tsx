@@ -16,6 +16,7 @@ import {
   buildScope,
   clampCount,
   compileExpression,
+  extractVariables,
   formatNumber,
   formatParseError,
   niceStep,
@@ -41,6 +42,7 @@ import type {
 import {
   isAppState,
   isStateLike,
+  buildParamRanges,
   normalizeState,
   templateParams,
 } from "./lib/state-utils";
@@ -66,6 +68,15 @@ export default function GraphApp() {
   const legendRef = useRef<{ x: number; y: number; w: number; h: number; rowH: number; ids: string[] } | null>(null);
   const legendColorTargetRef = useRef<string | null>(null);
   const drawRef = useRef<() => void>(() => undefined);
+  const paramOverlayRef = useRef<HTMLDivElement | null>(null);
+  const termsOverlayRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    type: "param" | "terms";
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
 
   const historyRef = useRef<AppState[]>([]);
   const futureRef = useRef<AppState[]>([]);
@@ -81,6 +92,13 @@ export default function GraphApp() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isTableOpen, setIsTableOpen] = useState(false);
+  const [showFullscreenParams, setShowFullscreenParams] = useState(true);
+  const [showFullscreenTerms, setShowFullscreenTerms] = useState(true);
+  const [paramPos, setParamPos] = useState({ x: 12, y: 12 });
+  const [termsPos, setTermsPos] = useState<{ x: number | null; y: number }>({
+    x: null,
+    y: 12,
+  });
   const [fitType, setFitType] = useState<
     "linear" | "quadratic" | "cubic" | "exponential" | "logarithmic" | "sinus"
   >("quadratic");
@@ -124,24 +142,6 @@ export default function GraphApp() {
   const syntaxTokens = useMemo(
     () => tokenizeExpr(activeGraph?.expr ?? ""),
     [activeGraph?.expr]
-  );
-
-  const compiledGraphs = useMemo(
-    () =>
-      graphs.map((graph) => {
-        try {
-          const compiled = compileExpression(graph.expr);
-          const fn = (x: number) => compiled(buildScope(x, graph.params));
-          return { ...graph, fn, error: "" };
-        } catch (error) {
-          return {
-            ...graph,
-            fn: null,
-            error: formatParseError(error),
-          };
-        }
-      }),
-    [graphs]
   );
 
   const commit = useCallback(
@@ -210,16 +210,107 @@ export default function GraphApp() {
     [commit]
   );
 
+  const updateParamRange = useCallback(
+    (id: string, key: string, range: { min: number; max: number; step: number }) => {
+      let min = range.min;
+      let max = range.max;
+      if (min >= max) {
+        max = min + 1;
+      }
+      const nextRange = { min, max, step: Math.max(0.01, range.step || 0.1) };
+      commit((prev) => ({
+        ...prev,
+        graphs: prev.graphs.map((graph) =>
+          graph.id === id
+            ? {
+                ...graph,
+                paramRanges: { ...graph.paramRanges, [key]: nextRange },
+              }
+            : graph
+        ),
+      }));
+    },
+    [commit]
+  );
+
   const applyTemplate = useCallback(
     (expr: string) => {
       if (!activeGraph) return;
+      const params = templateParams(expr);
       updateGraph(activeGraph.id, {
         expr,
-        params: templateParams(expr),
+        params,
+        paramRanges: buildParamRanges(params),
       });
     },
     [activeGraph, updateGraph]
   );
+
+  const syncGraphParams = useCallback((graph: GraphItem) => {
+    const vars = extractVariables(graph.expr);
+    const nextParams: Record<string, number> = { ...graph.params };
+    const nextRanges: Record<string, { min: number; max: number; step: number }> = {
+      ...(graph.paramRanges ?? {}),
+    };
+
+    vars.forEach((name) => {
+      if (nextParams[name] === undefined) nextParams[name] = 1;
+      if (!nextRanges[name]) nextRanges[name] = { min: -10, max: 10, step: 0.1 };
+    });
+
+    Object.keys(nextParams).forEach((key) => {
+      if (!vars.includes(key)) delete nextParams[key];
+    });
+    Object.keys(nextRanges).forEach((key) => {
+      if (!vars.includes(key)) delete nextRanges[key];
+    });
+
+    return { ...graph, params: nextParams, paramRanges: nextRanges };
+  }, []);
+
+  const compiledGraphs = useMemo(
+    () =>
+      graphs.map((graph) => {
+        const derivedGraph = syncGraphParams(graph);
+        try {
+          const compiled = compileExpression(derivedGraph.expr);
+          const fn = (x: number) => compiled(buildScope(x, derivedGraph.params));
+          return { ...derivedGraph, fn, error: "" };
+        } catch (error) {
+          return {
+            ...derivedGraph,
+            fn: null,
+            error: formatParseError(error),
+          };
+        }
+      }),
+    [graphs, syncGraphParams]
+  );
+
+  useEffect(() => {
+    if (graphs.length === 0) return;
+    const nextGraphs = graphs.map(syncGraphParams);
+    const changed = nextGraphs.some((graph, idx) => {
+      const current = graphs[idx];
+      const paramsKeys = Object.keys(current.params);
+      const nextParamsKeys = Object.keys(graph.params);
+      if (paramsKeys.length !== nextParamsKeys.length) return true;
+      if (paramsKeys.some((key) => current.params[key] !== graph.params[key])) {
+        return true;
+      }
+      const rangeKeys = Object.keys(current.paramRanges || {});
+      const nextRangeKeys = Object.keys(graph.paramRanges || {});
+      if (rangeKeys.length !== nextRangeKeys.length) return true;
+      return rangeKeys.some((key) => {
+        const a = current.paramRanges[key];
+        const b = graph.paramRanges[key];
+        return !a || !b || a.min !== b.min || a.max !== b.max || a.step !== b.step;
+      });
+    });
+    if (changed) {
+      setAppState((prev) => ({ ...prev, graphs: nextGraphs }));
+    }
+  }, [graphs, syncGraphParams]);
 
   const addGraph = useCallback(() => {
     commit((prev) => {
@@ -234,6 +325,7 @@ export default function GraphApp() {
         thickness: 2,
         visible: true,
         params: { ...DEFAULT_PARAMS },
+        paramRanges: buildParamRanges(DEFAULT_PARAMS),
         tangent: { enabled: false, x: 0 },
       };
       return {
@@ -326,6 +418,67 @@ export default function GraphApp() {
     document.addEventListener("fullscreenchange", handleChange);
     return () => document.removeEventListener("fullscreenchange", handleChange);
   }, []);
+
+  useEffect(() => {
+    const onMove = (event: MouseEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      const ref =
+        drag.type === "param" ? paramOverlayRef.current : termsOverlayRef.current;
+      const rect = ref?.getBoundingClientRect();
+      const width = rect?.width ?? 0;
+      const height = rect?.height ?? 0;
+      const maxX = Math.max(0, window.innerWidth - width - 8);
+      const maxY = Math.max(0, window.innerHeight - height - 8);
+      const nextX = Math.min(maxX, Math.max(0, drag.originX + dx));
+      const nextY = Math.min(maxY, Math.max(0, drag.originY + dy));
+      if (drag.type === "param") {
+        setParamPos({ x: nextX, y: nextY });
+      } else {
+        setTermsPos({ x: nextX, y: nextY });
+      }
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
+
+  const startDrag = useCallback(
+    (type: "param" | "terms", event: React.MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const rect =
+        type === "param"
+          ? paramOverlayRef.current?.getBoundingClientRect()
+          : termsOverlayRef.current?.getBoundingClientRect();
+      const originX =
+        type === "param"
+          ? paramPos.x
+          : termsPos.x ?? (rect?.left ?? 0);
+      const originY =
+        type === "param"
+          ? paramPos.y
+          : termsPos.y ?? (rect?.top ?? 0);
+      dragRef.current = {
+        type,
+        startX: event.clientX,
+        startY: event.clientY,
+        originX,
+        originY,
+      };
+      if (type === "terms" && termsPos.x === null) {
+        setTermsPos({ x: originX, y: originY });
+      }
+    },
+    [paramPos.x, termsPos.x, termsPos.y]
+  );
 
   const toggleFullscreen = useCallback(() => {
     const target = fullscreenRef.current;
@@ -1243,6 +1396,7 @@ export default function GraphApp() {
     updateGraph(activeGraph.id, {
       expr,
       params: { ...DEFAULT_PARAMS },
+      paramRanges: buildParamRanges(DEFAULT_PARAMS),
     });
     setStatus({
       kind: "ok",
@@ -1452,31 +1606,70 @@ export default function GraphApp() {
           </div>
           <div className="param-list">
             {activeGraph ? (
-              Object.entries(activeGraph.params).map(([key, value]) => (
-                <div className="param-row" key={key}>
-                  <div className="param-label">{key}</div>
-                  <input
-                    className="param-range"
-                    type="range"
-                    min={-10}
-                    max={10}
-                    step={0.1}
-                    value={value}
-                    onChange={(event) =>
-                      updateParam(activeGraph.id, key, Number(event.target.value))
-                    }
-                  />
-                  <input
-                    className="param-input"
-                    type="number"
-                    step={0.1}
-                    value={value}
-                    onChange={(event) =>
-                      updateParam(activeGraph.id, key, Number(event.target.value))
-                    }
-                  />
-                </div>
-              ))
+              Object.entries(activeGraph.params).map(([key, value]) => {
+                const range = activeGraph.paramRanges?.[key] ?? {
+                  min: -10,
+                  max: 10,
+                  step: 0.1,
+                };
+                return (
+                  <div className="param-block" key={key}>
+                    <div className="param-row">
+                      <div className="param-label">{key}</div>
+                      <input
+                        className="param-range"
+                        type="range"
+                        min={range.min}
+                        max={range.max}
+                        step={range.step}
+                        value={value}
+                        onChange={(event) =>
+                          updateParam(activeGraph.id, key, Number(event.target.value))
+                        }
+                      />
+                      <input
+                        className="param-input"
+                        type="number"
+                        step={range.step}
+                        value={value}
+                        onChange={(event) =>
+                          updateParam(activeGraph.id, key, Number(event.target.value))
+                        }
+                      />
+                    </div>
+                    <div className="param-bounds">
+                      <div className="field">
+                        <label className="muted">Min</label>
+                        <input
+                          type="number"
+                          step={0.1}
+                          value={range.min}
+                          onChange={(event) =>
+                            updateParamRange(activeGraph.id, key, {
+                              ...range,
+                              min: Number(event.target.value),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="muted">Max</label>
+                        <input
+                          type="number"
+                          step={0.1}
+                          value={range.max}
+                          onChange={(event) =>
+                            updateParamRange(activeGraph.id, key, {
+                              ...range,
+                              max: Number(event.target.value),
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
             ) : (
               <div className="note">Erst einen Graph hinzufuegen.</div>
             )}
@@ -1787,10 +1980,47 @@ export default function GraphApp() {
             />
             <div className="canvas-overlay">
               <div className="overlay-bottom">
-                <div className="coords">
+                <div className="coords coords-plain">
                   x: {formatNumber(coords.x, 1 / viewRef.current.scale)}, y:{" "}
                   {formatNumber(coords.y, 1 / viewRef.current.scale)}
                 </div>
+              </div>
+              <div className="overlay-controls">
+                {isFullscreen &&
+                  activeGraph &&
+                  Object.keys(activeGraph.params).length > 0 && (
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => setShowFullscreenParams((value) => !value)}
+                  >
+                    {showFullscreenParams ? "Slider ausblenden" : "Slider einblenden"}
+                  </button>
+                )}
+                {isFullscreen && graphs.length > 0 && (
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => setShowFullscreenTerms((value) => !value)}
+                  >
+                    {showFullscreenTerms ? "Terme ausblenden" : "Terme einblenden"}
+                  </button>
+                )}
+                {isFullscreen && (
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => {
+                      viewRef.current = { ...DEFAULT_VIEW };
+                      setViewTick((value) => value + 1);
+                      scheduleDraw();
+                      setParamPos({ x: 12, y: 12 });
+                      setTermsPos({ x: null, y: 12 });
+                    }}
+                  >
+                    Ansicht zuruecksetzen
+                  </button>
+                )}
                 <button
                   className="btn ghost"
                   type="button"
@@ -1799,6 +2029,88 @@ export default function GraphApp() {
                   {isFullscreen ? "Vollbild beenden" : "Vollbild"}
                 </button>
               </div>
+              {isFullscreen &&
+                graphs.length > 0 &&
+                showFullscreenTerms && (
+                <div
+                  className="terms-overlay draggable-overlay"
+                  ref={termsOverlayRef}
+                  style={
+                    termsPos.x === null
+                      ? { top: `${termsPos.y}px`, right: "12px" }
+                      : { top: `${termsPos.y}px`, left: `${termsPos.x}px` }
+                  }
+                >
+                  <div
+                    className="overlay-handle"
+                    onMouseDown={(event) => startDrag("terms", event)}
+                  >
+                    Funktionen
+                  </div>
+                  {graphs.map((graph, index) => (
+                    <div
+                      key={graph.id}
+                      className={`terms-row ${
+                        graph.id === activeId ? "active" : ""
+                      }`}
+                      onClick={() =>
+                        commit((prev) => ({ ...prev, activeId: graph.id }))
+                      }
+                    >
+                      <span
+                        className="graph-dot"
+                        style={{ background: graph.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="graph-label">
+                        {index + 1}. {graph.expr}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {isFullscreen &&
+                activeGraph &&
+                showFullscreenParams &&
+                Object.keys(activeGraph.params).length > 0 && (
+                <div
+                  className="param-overlay draggable-overlay"
+                  ref={paramOverlayRef}
+                  style={{ top: `${paramPos.y}px`, left: `${paramPos.x}px` }}
+                >
+                  <div
+                    className="overlay-handle"
+                    onMouseDown={(event) => startDrag("param", event)}
+                  >
+                    Parameter
+                  </div>
+                  {Object.entries(activeGraph.params).map(([key, value]) => {
+                    const range = activeGraph.paramRanges?.[key] ?? {
+                      min: -10,
+                      max: 10,
+                      step: 0.1,
+                    };
+                    return (
+                      <div className="param-overlay-row" key={key}>
+                        <div className="param-overlay-label">{key}</div>
+                        <input
+                          type="range"
+                          min={range.min}
+                          max={range.max}
+                          step={range.step}
+                          value={value}
+                          onChange={(event) =>
+                            updateParam(activeGraph.id, key, Number(event.target.value))
+                          }
+                        />
+                        <div className="param-overlay-value">
+                          {formatNumber(value, range.step)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
           {isTableOpen && (

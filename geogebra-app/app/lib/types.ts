@@ -18,6 +18,7 @@ export type GraphItem = {
   thickness: number;
   visible: boolean;
   params: Params;
+  paramRanges: Record<string, { min: number; max: number; step: number }>;
   tangent: {
     enabled: boolean;
     x: number;

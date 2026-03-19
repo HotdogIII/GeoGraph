@@ -421,11 +421,23 @@ input {
   gap: 10px;
 }
 
+.param-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .param-row {
   display: grid;
   grid-template-columns: 28px 1fr 80px;
   gap: 10px;
   align-items: center;
+}
+
+.param-bounds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .param-label {
@@ -568,13 +580,126 @@ input {
   bottom: 12px;
   right: 12px;
   pointer-events: auto;
-  background: rgba(255, 255, 255, 0.85);
-  border-radius: var(--radius-sm);
-  padding: 6px 10px;
-  box-shadow: 0 8px 18px rgba(20, 22, 34, 0.12);
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.coords.coords-plain {
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+
+.canvas-shell:fullscreen .overlay-bottom {
+  left: 12px;
+  right: auto;
+  bottom: 12px;
+}
+
+.canvas-overlay .overlay-bottom {
+  left: 12px;
+  right: auto;
+  bottom: 12px;
+}
+
+.overlay-controls {
+  position: absolute;
+  bottom: 12px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.canvas-shell:fullscreen .overlay-controls {
+  right: 12px;
+  bottom: 12px;
+}
+
+.param-overlay {
+  position: absolute;
+  width: min(260px, 70vw);
+  background: rgba(255, 255, 255, 0.9);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.terms-overlay {
+  position: absolute;
+  width: min(300px, 70vw);
+  background: rgba(255, 255, 255, 0.92);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draggable-overlay {
+  user-select: none;
+}
+
+.overlay-handle {
+  cursor: move;
+  font-weight: 600;
+  color: var(--ink-700);
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  background: rgba(20, 22, 34, 0.06);
+}
+
+.terms-row {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(24, 28, 42, 0.08);
+  background: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+}
+
+.terms-row.active {
+  border-color: rgba(31, 111, 235, 0.6);
+  box-shadow: 0 8px 16px rgba(31, 111, 235, 0.12);
+}
+
+.param-overlay-title {
+  font-weight: 600;
+  color: var(--ink-700);
+}
+
+.param-overlay-row {
+  display: grid;
+  grid-template-columns: 18px 1fr 48px;
+  gap: 8px;
+  align-items: center;
+}
+
+.param-overlay-label {
+  font-weight: 600;
+  color: var(--ink-700);
+}
+
+.param-overlay-value {
+  font-size: 0.85rem;
+  text-align: right;
+  color: var(--ink-500);
 }
 
 .graph-flyout {
@@ -664,5 +789,4 @@ input {
   display: flex;
   gap: 10px;
 }
-
 

@@ -19,6 +19,7 @@ const isGraphItem = (value: unknown): value is GraphItem => {
     isNumber(item.thickness) &&
     typeof item.visible === "boolean" &&
     isParams(item.params) &&
+    typeof item.paramRanges === "object" &&
     typeof item.tangent?.enabled === "boolean" &&
     isNumber(item.tangent?.x)
   );
@@ -78,6 +79,14 @@ export const templateParams = (expr: string): Params => {
   return { ...DEFAULT_PARAMS };
 };
 
+export const buildParamRanges = (params: Params) => {
+  const ranges: Record<string, { min: number; max: number; step: number }> = {};
+  Object.keys(params).forEach((key) => {
+    ranges[key] = { min: -10, max: 10, step: 0.1 };
+  });
+  return ranges;
+};
+
 export const normalizeState = (value: Partial<AppState>): AppState => {
   const next: AppState = {
     ...initialState,
@@ -85,6 +94,13 @@ export const normalizeState = (value: Partial<AppState>): AppState => {
     graphs: value.graphs ?? initialState.graphs,
     points: value.points ?? [],
   };
+  next.graphs = next.graphs.map((graph) => ({
+    ...graph,
+    paramRanges:
+      graph.paramRanges && Object.keys(graph.paramRanges).length > 0
+        ? graph.paramRanges
+        : buildParamRanges(graph.params),
+  }));
   const mode = value.tableRangeMode as AppState["tableRangeMode"] | "custom" | undefined;
   if (mode === "custom") {
     next.tableRangeMode = "xrange";
