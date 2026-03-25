@@ -30,7 +30,10 @@ export const formatNumber = (value: number, step: number) => {
 };
 
 export const normalizeExpr = (expr: string) => {
-  let next = expr;
+  let next = expr
+    .normalize("NFD")
+    .replace(/\p{Diacritic}/gu, "")
+    .replace(/ß/gi, "ss");
   next = next.replace(/(\d)([a-zA-Z])/g, "$1*$2");
   next = next.replace(/(\d)\s*\(/g, "$1*(");
   next = next.replace(/\)\s*(\d|[a-zA-Z])/g, ")*$1");
@@ -89,6 +92,10 @@ export const tokenizeExpr = (expr: string) => {
 export const clampCount = (value: number) => Math.max(5, Math.min(200, value));
 
 export const extractVariables = (expr: string) => {
+  const normalized = expr
+    .normalize("NFD")
+    .replace(/\p{Diacritic}/gu, "")
+    .replace(/ß/gi, "ss");
   const reserved = new Set([
     "x",
     "pi",
@@ -102,7 +109,7 @@ export const extractVariables = (expr: string) => {
     "exp",
   ]);
   const vars = new Set<string>();
-  tokenizeExpr(expr).forEach((token) => {
+  tokenizeExpr(normalized).forEach((token) => {
     if (token.type === "var") {
       const name = token.value;
       if (!reserved.has(name)) vars.add(name);

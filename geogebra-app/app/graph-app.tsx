@@ -518,23 +518,63 @@ export default function GraphApp() {
     ctx.fillStyle = "#f6f2ec";
     ctx.fillRect(0, 0, rect.width, rect.height);
 
+    const visibleRangeX = rect.width / scale;
     let tickStep = niceStep(90 / scale);
+    if (Number.isFinite(visibleRangeX) && visibleRangeX > 0) {
+      const rangeExp = Math.floor(Math.log10(visibleRangeX));
+      const minStepByRange = 10 ** (rangeExp - 1);
+      if (Number.isFinite(minStepByRange) && minStepByRange > 0) {
+        tickStep = Math.max(tickStep, minStepByRange);
+      }
+    }
     const maxAbsX = Math.max(
       Math.abs(centerX - midX / scale),
       Math.abs(centerX + midX / scale)
     );
     const sampleLabel = formatNumber(maxAbsX, tickStep);
-    const labelTargetPx = Math.max(90, sampleLabel.length * 7 + 22);
-    tickStep = niceStep(labelTargetPx / scale);
+    const labelTargetPx = Math.max(70, sampleLabel.length * 7 + 18);
+    const minStep = niceStep(labelTargetPx / scale);
+    if (minStep > tickStep) tickStep = minStep;
 
     if (showGrid) {
       const step = tickStep;
+      const minorStep = step / 5;
+      const drawMinor = minorStep * scale >= 8;
       const startX = Math.floor((centerX - midX / scale) / step) * step;
       const endX = Math.ceil((centerX + midX / scale) / step) * step;
       const startY = Math.floor((centerY - midY / scale) / step) * step;
       const endY = Math.ceil((centerY + midY / scale) / step) * step;
 
-      ctx.strokeStyle = "rgba(30, 34, 50, 0.08)";
+      if (drawMinor) {
+        ctx.strokeStyle = "rgba(30, 34, 50, 0.04)";
+        ctx.lineWidth = 1;
+        const startXMinor =
+          Math.floor((centerX - midX / scale) / minorStep) * minorStep;
+        const endXMinor =
+          Math.ceil((centerX + midX / scale) / minorStep) * minorStep;
+        const startYMinor =
+          Math.floor((centerY - midY / scale) / minorStep) * minorStep;
+        const endYMinor =
+          Math.ceil((centerY + midY / scale) / minorStep) * minorStep;
+
+        for (let x = startXMinor; x <= endXMinor; x += minorStep) {
+          const sx = (x - centerX) * scale + midX;
+          ctx.beginPath();
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, rect.height);
+          ctx.stroke();
+        }
+
+        for (let y = startYMinor; y <= endYMinor; y += minorStep) {
+          const sy = midY - (y - centerY) * scale;
+          ctx.beginPath();
+          ctx.moveTo(0, sy);
+          ctx.lineTo(rect.width, sy);
+          ctx.stroke();
+        }
+      }
+
+      ctx.strokeStyle = "rgba(30, 34, 50, 0.1)";
       ctx.lineWidth = 1;
 
       for (let x = startX; x <= endX; x += step) {
@@ -1455,7 +1495,10 @@ export default function GraphApp() {
         </div>
       </header>
 
-      <main className={`layout ${isSidebarOpen ? "" : "sidebar-collapsed"}`}>
+      <main
+        className={`layout ${isSidebarOpen ? "" : "sidebar-collapsed"}`}
+        data-testid="layout"
+      >
         <section className={`panel ${isSidebarOpen ? "" : "collapsed"}`}>
           <div className="panel-header">
             <div className="panel-title">Graphen</div>
@@ -1463,7 +1506,7 @@ export default function GraphApp() {
               Mehrere Funktionen gleichzeitig anzeigen und verwalten.
             </div>
           </div>
-          <div className="graph-list">
+          <div className="graph-list" data-testid="graph-list">
             {graphs.length === 0 ? (
               <div className="note">Noch kein Graph. Fuege einen hinzu.</div>
             ) : (
@@ -1474,6 +1517,7 @@ export default function GraphApp() {
                   className={`graph-item ${
                     graph.id === activeId ? "active" : ""
                   }`}
+                  data-testid="graph-item"
                   onClick={() =>
                     commit((prev) => ({ ...prev, activeId: graph.id }))
                   }
@@ -1496,6 +1540,7 @@ export default function GraphApp() {
                   />
                   <span
                     className="graph-remove"
+                    data-testid="graph-remove"
                     onClick={(event) => {
                       event.stopPropagation();
                       removeGraph(graph.id);
@@ -1507,7 +1552,12 @@ export default function GraphApp() {
               ))
             )}
           </div>
-          <button className="btn ghost full" type="button" onClick={addGraph}>
+          <button
+            className="btn ghost full"
+            type="button"
+            onClick={addGraph}
+            data-testid="add-graph"
+          >
             + Graph hinzufuegen
           </button>
 
@@ -1613,7 +1663,7 @@ export default function GraphApp() {
                   step: 0.1,
                 };
                 return (
-                  <div className="param-block" key={key}>
+                  <div className="param-block" key={key} data-testid={`param-block-${key}`}>
                     <div className="param-row">
                       <div className="param-label">{key}</div>
                       <input
@@ -1623,6 +1673,7 @@ export default function GraphApp() {
                         max={range.max}
                         step={range.step}
                         value={value}
+                        data-testid={`param-range-${key}`}
                         onChange={(event) =>
                           updateParam(activeGraph.id, key, Number(event.target.value))
                         }
@@ -1632,6 +1683,7 @@ export default function GraphApp() {
                         type="number"
                         step={range.step}
                         value={value}
+                        data-testid={`param-value-${key}`}
                         onChange={(event) =>
                           updateParam(activeGraph.id, key, Number(event.target.value))
                         }
@@ -1644,6 +1696,7 @@ export default function GraphApp() {
                           type="number"
                           step={0.1}
                           value={range.min}
+                          data-testid={`param-min-${key}`}
                           onChange={(event) =>
                             updateParamRange(activeGraph.id, key, {
                               ...range,
@@ -1658,6 +1711,7 @@ export default function GraphApp() {
                           type="number"
                           step={0.1}
                           value={range.max}
+                          data-testid={`param-max-${key}`}
                           onChange={(event) =>
                             updateParamRange(activeGraph.id, key, {
                               ...range,
@@ -1709,6 +1763,20 @@ export default function GraphApp() {
                 }
               />
               <span>Marker</span>
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={pointMode}
+                onChange={(event) =>
+                  commit((prev) => ({
+                    ...prev,
+                    pointMode: event.target.checked,
+                  }))
+                }
+                data-testid="point-mode"
+              />
+              <span>Punkte setzen</span>
             </label>
           </div>
           <div className="row">
@@ -1928,6 +1996,7 @@ export default function GraphApp() {
             className="btn ghost canvas-toggle canvas-toggle-left"
             type="button"
             onClick={() => setIsSidebarOpen((value) => !value)}
+            data-testid="sidebar-toggle"
           >
             {isSidebarOpen ? "Sidebar einklappen" : "Sidebar ausklappen"}
           </button>
@@ -1936,6 +2005,7 @@ export default function GraphApp() {
               className="btn ghost"
               type="button"
               onClick={() => setIsTableOpen((value) => !value)}
+              data-testid="table-toggle"
             >
               {isTableOpen ? "Tabelle schließen" : "Tabelle öffnen"}
             </button>
@@ -1969,6 +2039,7 @@ export default function GraphApp() {
             <canvas
               ref={canvasRef}
               className="graph"
+              data-testid="graph-canvas"
               onMouseDown={handlePointerDown}
               onMouseMove={handlePointerMove}
               onMouseUp={handlePointerUp}
@@ -1980,7 +2051,7 @@ export default function GraphApp() {
             />
             <div className="canvas-overlay">
               <div className="overlay-bottom">
-                <div className="coords coords-plain">
+                <div className="coords coords-plain" data-testid="coords-display">
                   x: {formatNumber(coords.x, 1 / viewRef.current.scale)}, y:{" "}
                   {formatNumber(coords.y, 1 / viewRef.current.scale)}
                 </div>
@@ -2010,6 +2081,7 @@ export default function GraphApp() {
                   <button
                     className="btn ghost"
                     type="button"
+                    data-testid="fullscreen-reset"
                     onClick={() => {
                       viewRef.current = { ...DEFAULT_VIEW };
                       setViewTick((value) => value + 1);
@@ -2035,6 +2107,7 @@ export default function GraphApp() {
                 <div
                   className="terms-overlay draggable-overlay"
                   ref={termsOverlayRef}
+                  data-testid="terms-overlay"
                   style={
                     termsPos.x === null
                       ? { top: `${termsPos.y}px`, right: "12px" }
@@ -2043,6 +2116,7 @@ export default function GraphApp() {
                 >
                   <div
                     className="overlay-handle"
+                    data-testid="terms-handle"
                     onMouseDown={(event) => startDrag("terms", event)}
                   >
                     Funktionen
@@ -2076,10 +2150,12 @@ export default function GraphApp() {
                 <div
                   className="param-overlay draggable-overlay"
                   ref={paramOverlayRef}
+                  data-testid="param-overlay"
                   style={{ top: `${paramPos.y}px`, left: `${paramPos.x}px` }}
                 >
                   <div
                     className="overlay-handle"
+                    data-testid="param-handle"
                     onMouseDown={(event) => startDrag("param", event)}
                   >
                     Parameter
@@ -2114,7 +2190,7 @@ export default function GraphApp() {
             </div>
           </div>
           {isTableOpen && (
-            <div className="table-panel floating">
+            <div className="table-panel floating" data-testid="table-panel">
               <div className="panel-header">
                 <div className="panel-title">Wertetabelle</div>
                 <button
