@@ -14,6 +14,25 @@ export const niceStep = (raw: number) => {
   return 10 * base;
 };
 
+export const niceNumber = (range: number, round: boolean) => {
+  if (range <= 0 || !Number.isFinite(range)) return 1;
+  const exponent = Math.floor(Math.log10(range));
+  const fraction = range / 10 ** exponent;
+  let niceFraction: number;
+  if (round) {
+    if (fraction < 1.5) niceFraction = 1;
+    else if (fraction < 3) niceFraction = 2;
+    else if (fraction < 7) niceFraction = 5;
+    else niceFraction = 10;
+  } else {
+    if (fraction <= 1) niceFraction = 1;
+    else if (fraction <= 2) niceFraction = 2;
+    else if (fraction <= 5) niceFraction = 5;
+    else niceFraction = 10;
+  }
+  return niceFraction * 10 ** exponent;
+};
+
 export const decimalsForStep = (step: number) => {
   if (step <= 0) return 2;
   const exp = Math.floor(Math.log10(step));
@@ -26,7 +45,11 @@ export const formatNumber = (value: number, step: number) => {
     return value.toExponential(2);
   }
   const decimals = decimalsForStep(step);
-  return value.toFixed(decimals).replace(/\.?0+$/, "");
+  let out = value.toFixed(decimals);
+  if (out.includes(".")) {
+    out = out.replace(/0+$/, "").replace(/\.$/, "");
+  }
+  return out;
 };
 
 export const normalizeExpr = (expr: string) => {

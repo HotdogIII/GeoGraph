@@ -7,7 +7,7 @@ export const PROJECT_VERSION = 1;
 export const DEFAULT_VIEW: ViewState = {
   centerX: 0,
   centerY: 0,
-  scale: 60,
+  scale: 80,
 };
 
 export const DEFAULT_PARAMS: Params = {

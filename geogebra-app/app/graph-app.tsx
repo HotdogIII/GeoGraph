@@ -19,6 +19,7 @@ import {
   extractVariables,
   formatNumber,
   formatParseError,
+  niceNumber,
   niceStep,
   tokenizeExpr,
 } from "./lib/math-utils";
@@ -420,7 +421,7 @@ export default function GraphApp() {
   }, []);
 
   useEffect(() => {
-    const onMove = (event: MouseEvent) => {
+    const onMove = (event: globalThis.MouseEvent) => {
       const drag = dragRef.current;
       if (!drag) return;
       const dx = event.clientX - drag.startX;
@@ -519,21 +520,15 @@ export default function GraphApp() {
     ctx.fillRect(0, 0, rect.width, rect.height);
 
     const visibleRangeX = rect.width / scale;
-    let tickStep = niceStep(90 / scale);
-    if (Number.isFinite(visibleRangeX) && visibleRangeX > 0) {
-      const rangeExp = Math.floor(Math.log10(visibleRangeX));
-      const minStepByRange = 10 ** (rangeExp - 1);
-      if (Number.isFinite(minStepByRange) && minStepByRange > 0) {
-        tickStep = Math.max(tickStep, minStepByRange);
-      }
-    }
+    const targetLabelPx = 90;
+    let tickStep = niceNumber(targetLabelPx / scale, true);
     const maxAbsX = Math.max(
       Math.abs(centerX - midX / scale),
       Math.abs(centerX + midX / scale)
     );
     const sampleLabel = formatNumber(maxAbsX, tickStep);
     const labelTargetPx = Math.max(70, sampleLabel.length * 7 + 18);
-    const minStep = niceStep(labelTargetPx / scale);
+    const minStep = niceNumber(labelTargetPx / scale, true);
     if (minStep > tickStep) tickStep = minStep;
 
     if (showGrid) {
@@ -594,12 +589,12 @@ export default function GraphApp() {
       }
     }
 
+    const axisX = midY + centerY * scale;
+    const axisY = midX - centerX * scale;
+
     if (showAxes) {
       ctx.strokeStyle = "rgba(24, 28, 42, 0.5)";
       ctx.lineWidth = 1.5;
-
-      const axisX = midY + centerY * scale;
-      const axisY = midX - centerX * scale;
 
       ctx.beginPath();
       ctx.moveTo(0, axisX);
@@ -619,38 +614,38 @@ export default function GraphApp() {
     const visibleMaxX =
       xRangeMode === "custom" ? xMax : centerX + midX / scale;
 
-    const axisX = midY + centerY * scale;
-    const axisY = midX - centerX * scale;
+    const axisXVisible = axisX >= 12 && axisX <= rect.height - 18;
+    const axisYVisible = axisY >= 18 && axisY <= rect.width - 12;
+    const labelY = showAxes && axisXVisible ? axisX + 6 : axisX < 12 ? 6 : rect.height - 18;
+    const labelX = showAxes && axisYVisible ? axisY - 6 : axisY < 18 ? 12 : rect.width - 6;
 
-    if (showAxes) {
-      ctx.fillStyle = "rgba(24, 28, 42, 0.75)";
-      ctx.font = "12px 'Space Grotesk', sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "top";
+    ctx.fillStyle = "rgba(24, 28, 42, 0.75)";
+    ctx.font = "12px 'Space Grotesk', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = axisXVisible ? "top" : axisX < 12 ? "top" : "bottom";
 
-      const startLabelX =
-        Math.floor((centerX - midX / scale) / tickStep) * tickStep;
-      const endLabelX =
-        Math.ceil((centerX + midX / scale) / tickStep) * tickStep;
-      for (let x = startLabelX; x <= endLabelX; x += tickStep) {
-        if (Math.abs(x) < tickStep * 0.4) continue;
-        const sx = (x - centerX) * scale + midX;
-        if (sx < 12 || sx > rect.width - 12) continue;
-        ctx.fillText(formatNumber(x, tickStep), sx, axisX + 6);
-      }
+    const startLabelX =
+      Math.floor((centerX - midX / scale) / tickStep) * tickStep;
+    const endLabelX =
+      Math.ceil((centerX + midX / scale) / tickStep) * tickStep;
+    for (let x = startLabelX; x <= endLabelX; x += tickStep) {
+      if (Math.abs(x) < tickStep * 0.4) continue;
+      const sx = (x - centerX) * scale + midX;
+      if (sx < 12 || sx > rect.width - 12) continue;
+      ctx.fillText(formatNumber(x, tickStep), sx, labelY);
+    }
 
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      const startLabelY =
-        Math.floor((centerY - midY / scale) / tickStep) * tickStep;
-      const endLabelY =
-        Math.ceil((centerY + midY / scale) / tickStep) * tickStep;
-      for (let y = startLabelY; y <= endLabelY; y += tickStep) {
-        if (Math.abs(y) < tickStep * 0.4) continue;
-        const sy = midY - (y - centerY) * scale;
-        if (sy < 12 || sy > rect.height - 12) continue;
-        ctx.fillText(formatNumber(y, tickStep), axisY - 6, sy);
-      }
+    ctx.textAlign = axisYVisible ? "right" : axisY < 18 ? "left" : "right";
+    ctx.textBaseline = "middle";
+    const startLabelY =
+      Math.floor((centerY - midY / scale) / tickStep) * tickStep;
+    const endLabelY =
+      Math.ceil((centerY + midY / scale) / tickStep) * tickStep;
+    for (let y = startLabelY; y <= endLabelY; y += tickStep) {
+      if (Math.abs(y) < tickStep * 0.4) continue;
+      const sy = midY - (y - centerY) * scale;
+      if (sy < 12 || sy > rect.height - 12) continue;
+      ctx.fillText(formatNumber(y, tickStep), labelX, sy);
     }
 
     const drawLabel = (px: number, py: number, text: string, color = "#141622") => {
