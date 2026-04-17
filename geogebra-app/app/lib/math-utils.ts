@@ -1,4 +1,4 @@
-import { create, all } from "mathjs";
+﻿import { create, all } from "mathjs";
 import type { Params } from "./types";
 
 const math = create(all);
@@ -53,14 +53,41 @@ export const formatNumber = (value: number, step: number) => {
 };
 
 export const normalizeExpr = (expr: string) => {
+  const superscriptMap: Record<string, string> = {
+    "\u2070": "0",
+    "\u00B9": "1",
+    "\u00B2": "2",
+    "\u00B3": "3",
+    "\u2074": "4",
+    "\u2075": "5",
+    "\u2076": "6",
+    "\u2077": "7",
+    "\u2078": "8",
+    "\u2079": "9",
+  };
   let next = expr
+    .replace(/[\u005E\u02C6\u2038\u2303\u02C4\u0302]/g, "^")
+    .replace(/[\u00D7\u22C5\u2219]/g, "*")
+    .replace(/\u00F7/g, "/")
+    .replace(/[\u2212\u2013\u2014]/g, "-")
+    .replace(/(\d),(\d)/g, "$1.$2");
+  next = next
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
     .replace(/ß/gi, "ss");
+  next = next.replace(/[\u2070\u00B9\u00B2\u00B3\u2074\u2075\u2076\u2077\u2078\u2079]+/g, (match) =>
+    `^${match
+      .split("")
+      .map((ch) => superscriptMap[ch] ?? "")
+      .join("")}`
+  );
+  next = next.replace(/\*\*/g, "^");
+  next = next.replace(/\s*\^\s*/g, "^");
+  // Fallback for keyboard layouts where '^' is swallowed and users type x2 for x^2.
+  next = next.replace(/([a-zA-Z])\s*([0-9]+)/g, "$1^$2");
   next = next.replace(/(\d)([a-zA-Z])/g, "$1*$2");
   next = next.replace(/(\d)\s*\(/g, "$1*(");
   next = next.replace(/\)\s*(\d|[a-zA-Z])/g, ")*$1");
-  next = next.replace(/([a-zA-Z])\s*(\d)/g, "$1*$2");
   return next;
 };
 
@@ -116,6 +143,7 @@ export const clampCount = (value: number) => Math.max(5, Math.min(200, value));
 
 export const extractVariables = (expr: string) => {
   const normalized = expr
+    .replace(/[\u02C6\u0302]/g, "^")
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
     .replace(/ß/gi, "ss");

@@ -49,6 +49,7 @@ export const findMarkers = (
 ) => {
   const markers: { x: number; y: number; type: string; a?: number; b?: number }[] = [];
   const step = (maxX - minX) / samples;
+  const eps = 1e-6;
   const df = (x: number) => {
     const h = 1e-4 * Math.max(1, Math.abs(x));
     return (f(x + h) - f(x - h)) / (2 * h);
@@ -69,13 +70,28 @@ export const findMarkers = (
     const d1 = df(x);
     const d2 = d2f(x);
 
-    if (Number.isFinite(prevY) && Number.isFinite(y) && prevY * y <= 0) {
+    if (
+      Number.isFinite(prevY) &&
+      Number.isFinite(y) &&
+      (Math.abs(prevY) > eps || Math.abs(y) > eps) &&
+      prevY * y <= 0
+    ) {
       markers.push({ x, y, type: "root", a: prevX, b: x });
     }
-    if (Number.isFinite(prevDf) && Number.isFinite(d1) && prevDf * d1 <= 0) {
+    if (
+      Number.isFinite(prevDf) &&
+      Number.isFinite(d1) &&
+      (Math.abs(prevDf) > eps || Math.abs(d1) > eps) &&
+      prevDf * d1 <= 0
+    ) {
       markers.push({ x, y: f(x), type: "ext" });
     }
-    if (Number.isFinite(prevD2) && Number.isFinite(d2) && prevD2 * d2 <= 0) {
+    if (
+      Number.isFinite(prevD2) &&
+      Number.isFinite(d2) &&
+      (Math.abs(prevD2) > eps || Math.abs(d2) > eps) &&
+      prevD2 * d2 <= 0
+    ) {
       markers.push({ x, y: f(x), type: "infl" });
     }
 

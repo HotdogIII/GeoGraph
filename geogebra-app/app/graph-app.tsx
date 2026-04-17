@@ -114,6 +114,24 @@ export default function GraphApp() {
     }
   });
 
+  const getNextGraphId = useCallback((existing: GraphItem[]) => {
+    let max = 0;
+    const used = new Set(existing.map((graph) => graph.id));
+    existing.forEach((graph) => {
+      const match = /^g(\d+)$/.exec(graph.id);
+      if (match) {
+        const num = Number(match[1]);
+        if (Number.isFinite(num) && num > max) max = num;
+      }
+    });
+    let candidate = `g${max + 1}`;
+    while (used.has(candidate)) {
+      max += 1;
+      candidate = `g${max + 1}`;
+    }
+    return candidate;
+  }, []);
+
   const {
     graphs,
     activeId,
@@ -139,6 +157,15 @@ export default function GraphApp() {
     () => graphs.find((graph) => graph.id === activeId) ?? graphs[0] ?? null,
     [graphs, activeId]
   );
+
+  const validateExpression = useCallback((expr: string) => {
+    const raw = expr.trim();
+    if (!raw) return "Bitte einen Ausdruck eingeben.";
+    if (/[+\-*/^]\s*[+\-*/^]/.test(raw)) {
+      return "Ungueltiger Ausdruck: Zwei Rechenzeichen hintereinander.";
+    }
+    return "";
+  }, []);
 
   const syntaxTokens = useMemo(
     () => tokenizeExpr(activeGraph?.expr ?? ""),
@@ -273,6 +300,14 @@ export default function GraphApp() {
     () =>
       graphs.map((graph) => {
         const derivedGraph = syncGraphParams(graph);
+        const validationError = validateExpression(derivedGraph.expr);
+        if (validationError) {
+          return {
+            ...derivedGraph,
+            fn: null,
+            error: validationError,
+          };
+        }
         try {
           const compiled = compileExpression(derivedGraph.expr);
           const fn = (x: number) => compiled(buildScope(x, derivedGraph.params));
@@ -285,8 +320,18 @@ export default function GraphApp() {
           };
         }
       }),
-    [graphs, syncGraphParams]
+    [graphs, syncGraphParams, validateExpression]
   );
+
+  const activeGraphError =
+    compiledGraphs.find((graph) => graph.id === activeGraph?.id)?.error ?? "";
+  const graphErrorById = useMemo(() => {
+    const out: Record<string, string> = {};
+    compiledGraphs.forEach((graph) => {
+      if (graph.error) out[graph.id] = graph.error;
+    });
+    return out;
+  }, [compiledGraphs]);
 
   useEffect(() => {
     if (graphs.length === 0) return;
@@ -315,10 +360,7 @@ export default function GraphApp() {
 
   const addGraph = useCallback(() => {
     commit((prev) => {
-      const nextId =
-        prev.graphs.length > 0
-          ? `g${prev.graphs.length + 1}`
-          : `g${Date.now()}`;
+      const nextId = getNextGraphId(prev.graphs);
       const nextGraph: GraphItem = {
         id: nextId,
         expr: "x",
@@ -335,7 +377,7 @@ export default function GraphApp() {
         activeId: nextId,
       };
     });
-  }, [commit]);
+  }, [commit, getNextGraphId]);
 
   const removeGraph = useCallback(
     (id: string) => {
@@ -1525,7 +1567,19 @@ export default function GraphApp() {
                   <span className="graph-label">
                     {index + 1}. {graph.expr}
                   </span>
+                  {graphErrorById[graph.id] ? (
+                    <span
+                      className="graph-item-warning"
+                      title={graphErrorById[graph.id]}
+                      aria-label={graphErrorById[graph.id]}
+                    >
+                      !
+                    </span>
+                  ) : (
+                    <span className="graph-item-warning graph-item-warning-placeholder" aria-hidden="true" />
+                  )}
                   <input
+                    className="graph-visible-toggle"
                     type="checkbox"
                     checked={graph.visible}
                     onChange={(event) =>
@@ -1567,18 +1621,30 @@ export default function GraphApp() {
           </div>
           <div className="field">
             <label htmlFor="expr">y =</label>
-            <input
-              id="expr"
-              type="text"
-              list="expr-hints"
-              value={activeGraph?.expr ?? ""}
-              onChange={(event) =>
-                activeGraph &&
-                updateGraph(activeGraph.id, { expr: event.target.value })
-              }
-              spellCheck={false}
-              disabled={!activeGraph}
-            />
+            <div className="expr-input-wrap">
+              <input
+                id="expr"
+                type="text"
+                list="expr-hints"
+                value={activeGraph?.expr ?? ""}
+                onChange={(event) =>
+                  activeGraph &&
+                  updateGraph(activeGraph.id, { expr: event.target.value })
+                }
+                spellCheck={false}
+                disabled={!activeGraph}
+                className={activeGraphError ? "invalid" : ""}
+              />
+              {activeGraphError && (
+                <span
+                  className="expr-warning"
+                  title={activeGraphError}
+                  aria-label={activeGraphError}
+                >
+                  !
+                </span>
+              )}
+            </div>
             <datalist id="expr-hints">
               {FUNCTION_HINTS.map((hint) => (
                 <option key={hint} value={hint} />
@@ -2025,6 +2091,15 @@ export default function GraphApp() {
                     <span className="graph-label">
                       {index + 1}. {graph.expr}
                     </span>
+                    {graphErrorById[graph.id] && (
+                      <span
+                        className="graph-item-warning"
+                        title={graphErrorById[graph.id]}
+                        aria-label={graphErrorById[graph.id]}
+                      >
+                        !
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -2134,6 +2209,15 @@ export default function GraphApp() {
                       <span className="graph-label">
                         {index + 1}. {graph.expr}
                       </span>
+                      {graphErrorById[graph.id] && (
+                        <span
+                          className="graph-item-warning"
+                          title={graphErrorById[graph.id]}
+                          aria-label={graphErrorById[graph.id]}
+                        >
+                          !
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>
